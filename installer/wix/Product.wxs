@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+      Id="*"
+      Name="CFComic"
+      Language="2052"
+      Version="$(var.ProductVersion)"
+      Manufacturer="CFComic"
+      UpgradeCode="027195D4-72B6-4D6F-BA63-1857601A65BA"
+      Codepage="936">
+
+    <Package
+        InstallerVersion="500"
+        Compressed="yes"
+        InstallScope="perUser"
+        Platform="x64"
+        Description="CFComic manga and novel reader" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of CFComic is already installed. Please uninstall it first." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLDIR" />
+
+    <UIRef Id="WixUI_FeatureTree" />
+    <WixVariable Id="WixUILicenseRtf" Value="License.rtf" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProgramsFolder" Name="Programs">
+          <Directory Id="INSTALLDIR" Name="CFComic" />
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+      <Directory Id="DesktopFolder" />
+    </Directory>
+
+    <!-- 开始菜单快捷方式（始终创建） -->
+    <DirectoryRef Id="ProgramMenuFolder">
+      <Component Id="StartMenuComponent" Guid="F6D4B47C-D2CD-4B7E-BD4A-3F806271758C">
+        <Shortcut
+            Id="StartMenuShortcut"
+            Name="CFComic"
+            Description="CFComic reader"
+            Target="[INSTALLDIR]CFComic.exe"
+            WorkingDirectory="INSTALLDIR"
+            Icon="AppIcon" />
+        <RemoveFolder Id="RemoveStartMenuFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\CFComic" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <!-- 桌面快捷方式：单独一个 Feature，安装向导里是可勾选的“功能”，用户可取消 -->
+    <DirectoryRef Id="DesktopFolder">
+      <Component Id="DesktopShortcutComponent" Guid="ABD5B9BA-6136-4049-A6DB-610E20D795FE">
+        <Shortcut
+            Id="DesktopShortcut"
+            Name="CFComic"
+            Description="CFComic reader"
+            Target="[INSTALLDIR]CFComic.exe"
+            WorkingDirectory="INSTALLDIR"
+            Icon="AppIcon" />
+        <RegistryValue Root="HKCU" Key="Software\CFComic" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="MainApp" Title="CFComic (required)" Description="Install CFComic and the Start Menu shortcut" Level="1" Display="expand">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="StartMenuComponent" />
+    </Feature>
+
+    <!-- 安装向导里的勾选项：不勾就不创建桌面图标 -->
+    <Feature Id="DesktopShortcut" Title="Create Desktop Shortcut" Description="Uncheck this if you do not want a CFComic icon on the desktop" Level="1" Display="expand">
+      <ComponentRef Id="DesktopShortcutComponent" />
+    </Feature>
+  </Product>
+</Wix>

@@ -1,0 +1,88 @@
+[
+  {
+    "name": "搬山人小说网",
+    "baseUrls": ["https://www.banshanren.com"],
+    "search": {
+      "url": "/search/index?keyword={{key}}",
+      "item": "li.novel_li",
+      "title": "a.title",
+      "link": "a.title@href",
+      "author": ".info_box"
+    },
+    "detail": {
+      "title": "h1",
+      "author": ".info_box span.hl",
+      "intro": "div.novel_intro_box p",
+      "cover": "meta[property=\"og:image\"]@content"
+    },
+    "chapters": {
+      "item": "ul.chapter_list li a",
+      "name": "@title",
+      "url": "@href"
+    },
+    "content": {
+      "text": "div.chapter_content_box",
+      "remove": ["h2", "span.z", "script", "style"]
+    },
+    "browse": {
+      "item": "li.novel_li",
+      "title": "a.title",
+      "link": "a.title@href",
+      "author": ".info_box",
+      "cover": "img@data-src"
+    },
+    "categories": [
+      { "name": "全部", "url": "/all/0-0-0-0-0-0-1-1/" },
+      { "name": "奇幻玄幻", "url": "/all/0-4-0-0-0-0-1-1/" },
+      { "name": "现代都市", "url": "/all/0-3-0-0-0-0-1-1/" },
+      { "name": "穿越重生", "url": "/all/0-7-0-0-0-0-1-1/" },
+      { "name": "武侠仙侠", "url": "/all/0-8-0-0-0-0-1-1/" },
+      { "name": "BG言情", "url": "/all/0-5-0-0-0-0-1-1/" },
+      { "name": "BL耽美", "url": "/all/0-1-0-0-0-0-1-1/" },
+      { "name": "GL百合", "url": "/all/0-2-0-0-0-0-1-1/" }
+    ]
+  },
+  {
+    "name": "天空书屋",
+    "baseUrls": ["https://m.tkshuw.com"],
+    "search": {
+      "url": "/search.html?nf={{key}}",
+      "item": "div.s_list",
+      "title": "a",
+      "link": "a@href"
+    },
+    "detail": {
+      "title": "h1",
+      "author": "meta[property=\"og:novel:author\"]@content",
+      "intro": "meta[name=\"description\"]@content",
+      "cover": "meta[property=\"og:image\"]@content"
+    },
+    "chapters": {
+      "catalogUrl": "{url}all.html",
+      "item": "a[href*=/nf_][href$=.html]",
+      "name": "",
+      "url": "@href"
+    },
+    "content": {
+      "text": "#htmlContent",
+      "remove": ["script", "style", ".chapter-page-btn"]
+    },
+    "browse": {
+      "item": "div.s_list",
+      "title": "a",
+      "link": "a@href"
+    },
+    "categories": [
+      { "name": "全部", "url": "/sort/0_0_0_0.html" },
+      { "name": "仙侠", "url": "/sort/20_0_0_0/" },
+      { "name": "都市", "url": "/sort/21_0_0_0/" },
+      { "name": "历史", "url": "/sort/22_0_0_0/" },
+      { "name": "言情", "url": "/sort/23_0_0_0/" },
+      { "name": "网游", "url": "/sort/24_0_0_0/" },
+      { "name": "科幻", "url": "/sort/25_0_0_0/" },
+      { "name": "武侠", "url": "/sort/26_0_0_0/" },
+      { "name": "侦探", "url": "/sort/62_0_0_0/" },
+      { "name": "校园", "url": "/sort/64_0_0_0/" }
+    ]
+  }
+]

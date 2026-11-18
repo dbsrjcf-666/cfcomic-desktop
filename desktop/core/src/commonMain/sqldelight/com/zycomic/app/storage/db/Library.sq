@@ -1,0 +1,121 @@
+-- 书架 / 历史 / 阅读进度。
+--
+-- 一条记录同时承载"书架"与"历史"（on_shelf 区分），避免维护两套 ID 映射；
+-- 与旧版 library.json 的 ShelfItem 字段一一对应，便于一次性迁移。
+CREATE TABLE shelf_item (
+    manga_id TEXT NOT NULL PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    cover_url TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    on_shelf INTEGER NOT NULL DEFAULT 0,
+    added_at INTEGER NOT NULL DEFAULT 0,
+    last_read_at INTEGER NOT NULL DEFAULT 0,
+    last_chapter_id TEXT NOT NULL DEFAULT '',
+    last_chapter_name TEXT NOT NULL DEFAULT '',
+    last_page INTEGER NOT NULL DEFAULT 0,
+    last_page_total INTEGER NOT NULL DEFAULT 0,
+    category_id INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'manwa',
+    known_chapters INTEGER NOT NULL DEFAULT 0
+);
+
+-- 书架分类。0 表示"未分类"，不建一行。
+CREATE TABLE shelf_category (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    sort INTEGER NOT NULL DEFAULT 0
+);
+
+selectAll:
+SELECT * FROM shelf_item ORDER BY added_at DESC;
+
+selectShelf:
+SELECT * FROM shelf_item WHERE on_shelf = 1 ORDER BY added_at DESC;
+
+selectRecent:
+SELECT * FROM shelf_item WHERE last_read_at > 0 ORDER BY last_read_at DESC LIMIT :limit;
+
+selectById:
+SELECT * FROM shelf_item WHERE manga_id = :mangaId;
+
+countAll:
+SELECT COUNT(*) FROM shelf_item;
+
+upsert:
+INSERT OR REPLACE INTO shelf_item(
+    manga_id, title, cover_url, author, on_shelf, added_at, last_read_at,
+    last_chapter_id, last_chapter_name, last_page, last_page_total, category_id,
+    source, known_chapters
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+setKnownChapters:
+UPDATE shelf_item SET known_chapters = :count WHERE manga_id = :mangaId;
+
+setSource:
+UPDATE shelf_item SET source = :source WHERE manga_id = :mangaId;
+
+setOnShelf:
+UPDATE shelf_item SET on_shelf = :onShelf WHERE manga_id = :mangaId;
+
+updateProgress:
+UPDATE shelf_item
+SET title = ?, cover_url = ?, last_read_at = ?, last_chapter_id = ?,
+    last_chapter_name = ?, last_page = ?, last_page_total = ?
+WHERE manga_id = ?;
+
+updateSource:
+UPDATE shelf_item SET source = ? WHERE manga_id = ?;
+
+deleteById:
+DELETE FROM shelf_item WHERE manga_id = :mangaId;
+
+-- 简单键值表：记住上次选中的线路等运行期偏好。
+CREATE TABLE app_state (
+    key TEXT NOT NULL PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT ''
+);
+
+selectAllState:
+SELECT * FROM app_state;
+
+getState:
+SELECT value FROM app_state WHERE key = :key;
+
+putState:
+INSERT OR REPLACE INTO app_state(key, value) VALUES (?, ?);
+-- ==================== 书架分类 ====================
+
+selectShelfByCategory:
+SELECT * FROM shelf_item WHERE on_shelf = 1 AND category_id = :categoryId ORDER BY added_at DESC;
+
+selectShelfUncategorized:
+SELECT * FROM shelf_item WHERE on_shelf = 1 AND category_id = 0 ORDER BY added_at DESC;
+
+setCategory:
+UPDATE shelf_item SET category_id = :categoryId WHERE manga_id = :mangaId;
+
+countInCategory:
+SELECT COUNT(*) FROM shelf_item WHERE on_shelf = 1 AND category_id = :categoryId;
+
+selectCategories:
+SELECT * FROM shelf_category ORDER BY sort, id;
+
+insertCategory:
+INSERT INTO shelf_category(name, sort) VALUES (?, ?);
+
+renameCategory:
+UPDATE shelf_category SET name = :name WHERE id = :id;
+
+deleteCategory:
+DELETE FROM shelf_category WHERE id = :id;
+
+clearCategory:
+UPDATE shelf_item SET category_id = 0 WHERE category_id = :categoryId;
+clearProgress:
+UPDATE shelf_item SET
+    last_chapter_id = '',
+    last_chapter_name = '',
+    last_page = 0,
+    last_page_total = 0,
+    last_read_at = 0
+WHERE manga_id = :mangaId;

@@ -29,6 +29,14 @@ data class RemoteRouteConfig(
     val sources3: List<String> = emptyList(),
     /** 主机 -> IP 列表；桌面第一步不消费，保留原始结构以便后续接 DNS 策略。 */
     val rule: JsonObject = JsonObject(emptyMap()),
+    /**
+     * 解析时发现的、本版本不认识的顶层字段（如以后的 `lines4`）。
+     *
+     * 不参与序列化，只用来在设置页提示「配置里多了新东西」——否则新平台上线后
+     * 用户只会看到「线路/图源数量没变」，不知道是程序没适配。
+     */
+    @kotlinx.serialization.Transient
+    val unknownFields: List<String> = emptyList(),
 ) {
     /** 带协议的接口线路列表；裸域名补 https://。 */
     val normalizedLines: List<String>
@@ -37,8 +45,31 @@ data class RemoteRouteConfig(
     val normalizedLines2: List<String>
         get() = normalize(lines2)
 
+    val normalizedLines3: List<String>
+        get() = normalize(lines3)
+
+    /** PicACG 图源：裸域名，去掉空白与尾斜杠（没有就回落到内置池）。 */
+    val normalizedSources3: List<String>
+        get() = sources3.map { it.trim().trimEnd('/') }.filter { it.isNotEmpty() }.distinct()
+
     companion object {
-        fun parse(json: String): RemoteRouteConfig = ZyJson.decodeFromString(json)
+        /** 本版本认识的顶层字段；其余一律算「未知字段」。 */
+        val KNOWN_FIELDS: Set<String> = setOf(
+            "version", "updated_at", "port",
+            "lines", "sources",
+            "lines2", "sources2",
+            "lines3", "sources3",
+            "rule",
+        )
+
+        fun parse(json: String): RemoteRouteConfig {
+            // 先按 JsonObject 解析一次，才能看到被 ignoreUnknownKeys 丢掉的字段
+            val root = runCatching { ZyJson.parseToJsonElement(json) as? JsonObject }.getOrNull()
+                ?: return ZyJson.decodeFromString(json)
+            val config = ZyJson.decodeFromJsonElement(serializer(), root)
+            val unknown = root.keys.filterNot { it in KNOWN_FIELDS }.sorted()
+            return if (unknown.isEmpty()) config else config.copy(unknownFields = unknown)
+        }
 
         private fun normalize(raw: List<String>): List<String> = raw
             .map { it.trim().trimEnd('/') }

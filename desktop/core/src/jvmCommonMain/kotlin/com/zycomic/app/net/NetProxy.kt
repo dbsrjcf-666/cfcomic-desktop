@@ -62,3 +62,32 @@ object NetProxy {
 /** 给 OkHttp 客户端挂上当前代理（没有配置时就保持默认行为）。 */
 fun okhttp3.OkHttpClient.Builder.applyProxy(selector: ProxySelector? = NetProxy.selector()): okhttp3.OkHttpClient.Builder =
     if (selector != null) proxySelector(selector) else this
+
+/**
+ * 图片客户端的复用池。
+ *
+ * 以前每张图都 `OkHttpClient.Builder()…build()` 新建一个客户端，连接池随之作废：
+ * 封面/正文图每张都要重新做 TCP + TLS 握手（慢的话一张多等 1 秒）。
+ * 这里按「代理设置」缓存客户端，连接可以 keep-alive 复用。
+ */
+object ImageClientPool {
+
+    private val lock = Any()
+    private var proxyKey: String? = null
+    private val clients = mutableMapOf<String, okhttp3.OkHttpClient>()
+
+    fun get(key: String, build: () -> okhttp3.OkHttpClient): okhttp3.OkHttpClient = synchronized(lock) {
+        val current = NetProxy.url
+        if (proxyKey != current) {
+            clients.clear()
+            proxyKey = current
+        }
+        clients.getOrPut(key) { build() }
+    }
+}
+
+/** 图片下载用的 Dispatcher：并发比默认的 5/主机 高一些，网格一屏能同时拉更多封面。 */
+fun imageDispatcher(): okhttp3.Dispatcher = okhttp3.Dispatcher().apply {
+    maxRequests = 64
+    maxRequestsPerHost = 8
+}

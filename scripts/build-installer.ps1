@@ -12,7 +12,7 @@ param(
     [switch]$SkipTests,
     [switch]$Install,
     [string]$WixPath = 'D:\ZYcomic-harness\tools\wix',
-    [string]$Version = '1.0.0'
+    [string]$Version = '1.34.0'
 )
 
 $ErrorActionPreference = 'Stop'

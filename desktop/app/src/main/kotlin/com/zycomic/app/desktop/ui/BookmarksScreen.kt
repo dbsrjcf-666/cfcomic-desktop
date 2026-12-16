@@ -47,10 +47,10 @@ fun BookmarksScreen(state: AppState, initialNovel: Boolean = false) {
     var editingNovel by remember { mutableStateOf(false) }
 
     val comicBookmarks = state.bookmarks
-    val novelBookmarks = state.novelBookmarks
+    val novelBookmarks = state.novel.bookmarks
     val current = if (tab == 0) comicBookmarks else novelBookmarks
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp)) {
+    Column(Modifier.fillMaxSize().padding(PagePadding)) {
         TabRow(selectedTabIndex = tab) {
             Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("漫画书签 · ${comicBookmarks.size}") })
             Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("小说书签 · ${novelBookmarks.size}") })
@@ -58,16 +58,15 @@ fun BookmarksScreen(state: AppState, initialNovel: Boolean = false) {
         Spacer(Modifier.height(12.dp))
 
         if (current.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    text = if (tab == 0) {
-                        "还没有漫画书签。阅读时点顶栏「☆ 书签」即可标记当前页。"
-                    } else {
-                        "还没有小说书签。阅读时点顶栏「☆ 书签」即可标记当前章节。"
-                    },
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            EmptyState(
+                title = if (tab == 0) "还没有漫画书签" else "还没有小说书签",
+                hint = if (tab == 0) {
+                    "阅读时点顶栏的书签按钮即可标记当前页。"
+                } else {
+                    "阅读时点顶栏的书签按钮即可标记当前章节。"
+                },
+                glyph = ZyGlyph.Star,
+            )
             return@Column
         }
 
@@ -139,11 +138,11 @@ fun BookmarksScreen(state: AppState, initialNovel: Boolean = false) {
                             }) { Text("笔记") }
                             OutlinedButton(onClick = {
                                 scope.launch {
-                                    if (tab == 0) state.openBookmark(bookmark) else state.openNovelBookmark(bookmark)
+                                    if (tab == 0) state.openBookmark(bookmark) else state.novel.openNovelBookmark(bookmark)
                                 }
                             }) { Text("跳转") }
                             TextButton(onClick = {
-                                if (tab == 1) state.removeNovelBookmark(bookmark.id) else state.removeBookmark(bookmark.id)
+                                if (tab == 1) state.novel.removeNovelBookmark(bookmark.id) else state.removeBookmark(bookmark.id)
                             }) { Text("删除") }
                         }
                     }
@@ -167,7 +166,7 @@ fun BookmarksScreen(state: AppState, initialNovel: Boolean = false) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         androidx.compose.material3.Button(onClick = {
                             if (editingNovel) {
-                                state.updateNovelBookmarkNote(bookmark.id, note)
+                                state.novel.updateNovelBookmarkNote(bookmark.id, note)
                             } else {
                                 state.updateBookmarkNote(bookmark.id, note)
                             }

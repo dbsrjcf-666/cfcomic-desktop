@@ -41,7 +41,34 @@ data class ShelfItem(
     val source: String = "manwa",
     /** 上次已知的章节数，用来判断"有没有新章节"。 */
     val knownChapters: Int = 0,
-)
+    /** 内容类型：漫画还是小说。漫画/小说书架与历史靠它区分，不靠 [source] 前缀。 */
+    val kind: String = "",
+) {
+    val contentKind: ContentKindValue get() = ContentKind.of(kind)
+}
+
+/**
+ * 内容类型：漫画 / 小说。
+ *
+ * 两种模式在存储上是同一张 `shelf_item` 表，但用 [kind] 列硬区分；
+ * 这样「小说源改了命名」也不会让小说跑到漫画书架上。
+ */
+object ContentKind {
+    const val COMIC = "comic"
+    const val NOVEL = "novel"
+
+    /** 由来源标识推断类型（历史数据兼容：`novel:*` 一律算小说）。 */
+    fun fromSource(source: String): String =
+        if (source.startsWith("novel", ignoreCase = true)) NOVEL else COMIC
+
+    fun of(value: String): ContentKindValue =
+        if (value.equals(NOVEL, ignoreCase = true)) ContentKindValue.NOVEL else ContentKindValue.COMIC
+}
+
+enum class ContentKindValue(val id: String) {
+    COMIC(ContentKind.COMIC),
+    NOVEL(ContentKind.NOVEL),
+}
 
 /** 书架分类；id=0 表示"未分类"，不会作为一行存在。 */
 @Serializable
@@ -120,6 +147,17 @@ class LibraryStore(dbPath: Path = defaultPath()) {
             runCatching {
                 driver.execute(null, "ALTER TABLE shelf_item ADD COLUMN known_chapters INTEGER NOT NULL DEFAULT 0", 0)
             }
+            // 漫画/小说分离：补 kind 列，并按历史上的 source 前缀回填（可重复执行）
+            runCatching {
+                driver.execute(null, "ALTER TABLE shelf_item ADD COLUMN kind TEXT NOT NULL DEFAULT 'comic'", 0)
+            }
+            runCatching {
+                driver.execute(
+                    null,
+                    "UPDATE shelf_item SET kind = 'novel' WHERE source LIKE 'novel%' AND kind <> 'novel'",
+                    0,
+                )
+            }
         }
         migrateLegacyJson(dbPath)
     }
@@ -150,9 +188,17 @@ class LibraryStore(dbPath: Path = defaultPath()) {
 
     fun shelf(): List<ShelfItem> = queries.selectShelf().executeAsList().map { it.toModel() }
 
+    /** 按内容类型取书架（漫画 / 小说）。 */
+    fun shelf(kind: ContentKindValue): List<ShelfItem> =
+        queries.selectShelfByKind(kind.id).executeAsList().map { it.toModel() }
+
     /** 最近读过（含书架项），按阅读时间倒序。 */
     fun recent(limit: Int = 20): List<ShelfItem> =
         queries.selectRecent(limit.toLong()).executeAsList().map { it.toModel() }
+
+    /** 按内容类型取历史（漫画 / 小说各自独立）。 */
+    fun recent(kind: ContentKindValue, limit: Int = 20): List<ShelfItem> =
+        queries.selectRecentByKind(kind.id, limit.toLong()).executeAsList().map { it.toModel() }
 
     fun get(mangaId: String): ShelfItem? =
         queries.selectById(mangaId).executeAsOneOrNull()?.toModel()
@@ -166,8 +212,10 @@ class LibraryStore(dbPath: Path = defaultPath()) {
     /** 加入书架（已存在则只置位，不覆盖已有进度）。 */
     fun addToShelf(item: ShelfItem) {
         val existing = get(item.mangaId)
+        // kind 未显式给定时按 source 推断，保证老调用方（漫画）不用改
+        val explicitKind = item.kind.ifBlank { ContentKind.fromSource(item.source) }
         val merged = if (existing == null) {
-            item.copy(onShelf = true, addedAt = item.addedAt.takeIf { it > 0 } ?: now())
+            item.copy(onShelf = true, addedAt = item.addedAt.takeIf { it > 0 } ?: now(), kind = explicitKind)
         } else {
             existing.copy(
                 onShelf = true,
@@ -175,6 +223,7 @@ class LibraryStore(dbPath: Path = defaultPath()) {
                 coverUrl = item.coverUrl.ifBlank { existing.coverUrl },
                 author = item.author.ifBlank { existing.author },
                 addedAt = existing.addedAt.takeIf { it > 0 } ?: now(),
+                kind = explicitKind,
             )
         }
         upsert(merged)
@@ -235,6 +284,7 @@ class LibraryStore(dbPath: Path = defaultPath()) {
                     lastPage = page,
                     lastPageTotal = total,
                     source = source,
+                    kind = ContentKind.fromSource(source),
                 ),
             )
         } else {
@@ -259,6 +309,7 @@ class LibraryStore(dbPath: Path = defaultPath()) {
     /** 修正某条记录的来源（历史里老数据可能标错）。 */
     fun setSource(mangaId: String, source: String) {
         runCatching { queries.updateSource(source = source, manga_id = mangaId) }
+        runCatching { queries.setKind(ContentKind.fromSource(source), mangaId) }
     }
 
     // ==================== 运行期状态（键值） ====================
@@ -294,7 +345,10 @@ class LibraryStore(dbPath: Path = defaultPath()) {
             exportedAt = System.currentTimeMillis(),
             items = items(),
             categories = categories(),
-            state = queries.selectAllState().executeAsList().associate { it.key to it.value_ },
+            // 备份里不放凭据：token/密码/代理都属于本机隐私，导出的文件可能被分享
+            state = queries.selectAllState().executeAsList()
+                .filterNot { isSensitiveStateKey(it.key) }
+                .associate { it.key to it.value_ },
         )
         return BackupJson.encodeToString(BackupPayload.serializer(), payload)
     }
@@ -381,6 +435,7 @@ class LibraryStore(dbPath: Path = defaultPath()) {
             category_id = item.categoryId,
             source = item.source,
             known_chapters = item.knownChapters.toLong(),
+            kind = item.kind.ifBlank { ContentKind.fromSource(item.source) },
         )
     }
 
@@ -398,6 +453,7 @@ class LibraryStore(dbPath: Path = defaultPath()) {
         lastPageTotal = last_page_total.toInt(),
         categoryId = category_id,
         source = source,
+        kind = kind.ifBlank { ContentKind.fromSource(source) },
         knownChapters = known_chapters.toInt(),
     )
 

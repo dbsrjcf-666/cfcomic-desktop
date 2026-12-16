@@ -152,6 +152,54 @@ object ExtensionMarket {
         return installed.any { it == key || key.endsWith(it) || it.endsWith(key) }
     }
 
+    /**
+     * 下载到的字节是不是一个真正的 zip/jar/apk（`PK` 魔数）。
+     *
+     * 仓库索引只有元数据、没有哈希，做不到验签；但镜像/代理返回 HTML 错误页或空响应时
+     * 至少能当场拦住，不至于把网页当 jar 交给类加载器。
+     */
+    fun looksLikeArchive(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        if (bytes[0] != 0x50.toByte() || bytes[1] != 0x4B.toByte()) return false
+        return when (bytes[2].toInt() and 0xFF) {
+            3, 5, 7 -> true // PK\x03\x04 普通条目 / PK\x05\x06 空归档 / PK\x07\x08 分卷
+            else -> false
+        }
+    }
+
+    /** 从已安装文件名里取版本号：`...-v1.6.28.jar` → `1.6.28`。 */
+    fun installedVersion(fileName: String): String? {
+        val base = fileName.substringBeforeLast('.', fileName)
+        val index = base.lastIndexOf("-v")
+        if (index < 0) return null
+        val version = base.substring(index + 2).trim()
+        return version.takeIf { it.isNotEmpty() && it.first().isDigit() }
+    }
+
+    /** 版本号比较（按 `.` 分段取数字比，缺段按 0）：>0 表示 [a] 比 [b] 新。 */
+    fun compareVersions(a: String, b: String): Int {
+        fun parts(raw: String) = raw.split('.').map { seg -> seg.takeWhile { it.isDigit() }.toIntOrNull() ?: 0 }
+        val left = parts(a)
+        val right = parts(b)
+        for (i in 0 until maxOf(left.size, right.size)) {
+            val diff = left.getOrElse(i) { 0 } - right.getOrElse(i) { 0 }
+            if (diff != 0) return diff
+        }
+        return 0
+    }
+
+    /** 已装文件里对应的版本号（认不出来返回 null）。 */
+    fun localVersionOf(entry: ExtensionEntry, dir: Path): String? {
+        val key = entry.pkg.substringAfterLast('.').lowercase()
+        return installedFiles(dir)
+            .mapNotNull { file ->
+                val name = file.fileName.toString()
+                val installed = installedKey(name) ?: return@mapNotNull null
+                if (installed == key) installedVersion(name) else null
+            }
+            .maxWithOrNull { x, y -> compareVersions(x, y) }
+    }
+
     /** 下载到扩展目录，返回写入的文件。已存在同名文件时用新文件名，避免覆盖正在使用的 jar。 */
     suspend fun download(
         entry: ExtensionEntry,
@@ -177,6 +225,11 @@ object ExtensionMarket {
                     throw error
                 }
             }
+        // 索引里没有哈希/签名可对，至少确认下到的是个压缩包：
+        // 镜像/代理挂了返回 HTML 错误页时，以前会把网页当 jar 存下去再交给类加载器
+        require(looksLikeArchive(bytes)) {
+            "下载到的不是有效的扩展包（${bytes.size} 字节，可能被镜像/代理返回了网页），已放弃安装"
+        }
         // 目标文件已存在（更新场景）：换一个带时间戳的名字，让新版本立即能加载，
         // 旧文件留到下次启动时清理（Windows 下被 classloader 占用的 jar 删不掉）
         val desired = dir.resolve(entry.fileName)

@@ -64,6 +64,15 @@ tasks.register<JavaExec>("jm") {
     args("jm")
     workingDir = rootProject.projectDir
 }
+// 宇总排行（联网）：抓 B 站 / 腾讯 / 快看官方榜单。
+tasks.register<JavaExec>("rank") {
+    group = "verification"
+    description = "抓取宇总排行（需要联网）"
+    classpath = sourceSets["main"].runtimeClasspath
+    mainClass.set("com.zycomic.app.cli.MainKt")
+    args("rank", "BILIBILI", "--sub", "1")
+    workingDir = rootProject.projectDir
+}
 // PicACG 冒烟（联网）：验签名；配了账号则跑全链路。
 tasks.register<JavaExec>("picacg") {
     group = "verification"

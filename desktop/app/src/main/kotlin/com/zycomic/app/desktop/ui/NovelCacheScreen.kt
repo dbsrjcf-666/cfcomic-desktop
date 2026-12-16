@@ -44,7 +44,7 @@ import com.zycomic.app.novel.NovelCacheMeta
 @Composable
 fun NovelCacheScreen(state: AppState) {
     var keyword by remember { mutableStateOf("") }
-    val books = remember(state.novelCacheVersion) {
+    val books = remember(state.novel.cacheVersion) {
         NovelCache.listBooks()
     }
     val shown = remember(books, keyword) {
@@ -99,9 +99,9 @@ fun NovelCacheScreen(state: AppState) {
                 CacheRow(
                     state = state,
                     meta = meta,
-                    onOpen = { state.openCachedNovel(meta) },
-                    onExport = { state.exportCachedNovel(meta) },
-                    onDelete = { state.deleteCachedNovel(meta) },
+                    onOpen = { state.novel.openCachedNovel(meta) },
+                    onExport = { state.novel.exportCachedNovel(meta) },
+                    onDelete = { state.novel.deleteCachedNovel(meta) },
                 )
             }
         }

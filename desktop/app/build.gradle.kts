@@ -6,6 +6,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins {
     kotlin("jvm")
     kotlin("plugin.compose")
+    kotlin("plugin.serialization")
     id("org.jetbrains.compose") version "1.12.2"
 }
 
@@ -60,9 +61,18 @@ compose.desktop {
             // 裁剪出的运行时里没有该模块，打包版启动即 NoClassDefFoundError。
             modules("java.sql")
             packageName = "CFComic"
-            packageVersion = "1.0.0"
+            packageVersion = "1.34.0"
             description = "CFComic（漫画 + 小说）桌面版"
             vendor = "CF"
+
+            // exe / 快捷方式 / 任务栏固定项的图标（默认是 JetBrains 的图标）
+            windows {
+                iconFile.set(project.file("../../installer/wix/cfcomic.ico"))
+                menuGroup = "CFComic"
+                shortcut = true
+                dirChooser = true
+                perUserInstall = true
+            }
         }
     }
 }

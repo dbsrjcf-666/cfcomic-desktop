@@ -26,27 +26,27 @@ class NovelBookmarkTest {
     fun `加书签后能找到，再点取消`() {
         val state = newState()
         val reader = reader()
-        state.toggleNovelBookmark(reader)
-        assertNotNull(state.novelBookmarkFor("https://example/book", "https://example/book/2"))
-        assertEquals(1, state.novelBookmarks.size)
-        state.toggleNovelBookmark(reader)
-        assertNull(state.novelBookmarkFor("https://example/book", "https://example/book/2"))
+        state.novel.toggleNovelBookmark(reader)
+        assertNotNull(state.novel.novelBookmarkFor("https://example/book", "https://example/book/2"))
+        assertEquals(1, state.novel.bookmarks.size)
+        state.novel.toggleNovelBookmark(reader)
+        assertNull(state.novel.novelBookmarkFor("https://example/book", "https://example/book/2"))
     }
 
     @Test
     fun `笔记能保存`() {
         val state = newState()
-        state.toggleNovelBookmark(reader())
-        val bookmark = state.novelBookmarks.first()
-        state.updateNovelBookmarkNote(bookmark.id, "这段很关键")
-        assertEquals("这段很关键", state.novelBookmarks.first().note)
+        state.novel.toggleNovelBookmark(reader())
+        val bookmark = state.novel.bookmarks.first()
+        state.novel.updateNovelBookmarkNote(bookmark.id, "这段很关键")
+        assertEquals("这段很关键", state.novel.bookmarks.first().note)
     }
 
     @Test
     fun `小说书签不会混到漫画书签里`() {
         val state = newState()
-        state.toggleNovelBookmark(reader())
+        state.novel.toggleNovelBookmark(reader())
         assertTrue(state.bookmarks.isEmpty())
-        assertEquals(1, state.novelBookmarks.size)
+        assertEquals(1, state.novel.bookmarks.size)
     }
 }

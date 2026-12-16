@@ -6,12 +6,14 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.printToString
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.runComposeUiTest
 import com.zycomic.app.desktop.AppState
+import com.zycomic.app.download.DownloadStore
 import com.zycomic.app.storage.LibraryStore
 import com.zycomic.app.storage.ShelfItem
 import org.junit.Test
@@ -30,7 +32,8 @@ class SettingsAndShelfTest {
         val dir = Files.createTempDirectory("zycomic-ui-test")
         val store = LibraryStore(dir.resolve("library.db"))
         items.forEach { store.addToShelf(it) }
-        return AppState(store)
+        // 注入临时下载目录，避免书架扫到用户真实的 %APPDATA%\ZYComic\downloads
+        return AppState(store, downloadStore = DownloadStore(dir.resolve("downloads")))
     }
 
     @Test
@@ -117,8 +120,8 @@ class SettingsAndShelfTest {
         onNodeWithText("PicACG 账号").assertExists()
         onNodeWithText("PicACG 的所有接口都需要账号，未登录时该源不可用。").assertExists()
         // 登录按钮在更下面，懒加载列表要先滚过去
-        onNodeWithTag("settings-list").performScrollToNode(hasText("登录"))
-        onNodeWithText("登录").assertIsNotEnabled()
+        onNodeWithTag("settings-list").performScrollToNode(hasText("登录 PicACG"))
+        onNodeWithText("登录 PicACG").assertIsNotEnabled()
     }
 
     @Test
@@ -144,13 +147,110 @@ class SettingsAndShelfTest {
         waitForIdle()
         onNodeWithText("账号").performClick()
         onNodeWithTag("settings-list").performScrollToNode(hasText("邮箱"))
-        onNodeWithText("邮箱").performTextInput("user@example.test")
-        onNodeWithText("密码").performTextInput("secret123")
-        onNodeWithText("登录").performClick()
+        onNodeWithTag("picacg-email").performTextInput("user@example.test")
+        onNodeWithTag("picacg-password").performTextInput("secret123")
+        onNodeWithText("登录 PicACG").performClick()
 
         assertEquals("user@example.test", email)
         assertEquals("secret123", password)
     }
+    @Test
+    fun `已登录漫蛙时显示同步与签到入口`() = runComposeUiTest {
+        val state = newState()
+        state.manwaStateForTest(
+            user = com.zycomic.app.net.ManwaUser(uid = "42", point = 120, level = 3, nickname = "阿甲"),
+            welfare = com.zycomic.app.net.ManwaWelfareData(
+                consecutiveSign = 3,
+                signList = listOf(
+                    com.zycomic.app.net.ManwaSignDay(date = "2026-11-01", status = "signedin"),
+                    com.zycomic.app.net.ManwaSignDay(date = "2026-11-23", status = "signedin"),
+                ),
+            ),
+            signDate = java.time.LocalDate.now().toString(),
+        )
+
+        setContent {
+            MaterialTheme {
+                SettingsScreen(
+                    state = state,
+                    onPinLine = {},
+                    onAutoSelect = {},
+                    onClearHistory = {},
+                    onClearDownloads = {},
+                    onRefreshConfig = {},
+                )
+            }
+        }
+
+        waitForIdle()
+        onNodeWithText("账号").performClick()
+        onNodeWithTag("settings-list").performScrollToNode(hasText("导入站点历史"))
+        onNodeWithText("导入站点历史").assertIsDisplayed()
+        onNodeWithText("重新签到").assertIsDisplayed()
+        onNodeWithTag("settings-list").performScrollToNode(hasText("今天已签", substring = true))
+        onNodeWithText("今天已签", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun `设置页线路与图源数量跟随配置`() = runComposeUiTest {
+        val state = newState()
+        state.link.applyPools(
+            com.zycomic.app.net.RemoteRouteConfig(
+                version = 117,
+                lines = (1..11).map { "https://api$it.example" },
+                sources = (1..101).map { "img$it.example" },
+                lines2 = (1..5).map { "https://jm$it.example" },
+                sources2 = (1..11).map { "jmimg$it.example" },
+            ),
+        )
+
+        setContent {
+            MaterialTheme {
+                SettingsScreen(
+                    state = state,
+                    onPinLine = {},
+                    onAutoSelect = {},
+                    onClearHistory = {},
+                    onClearDownloads = {},
+                    onRefreshConfig = {},
+                )
+            }
+        }
+
+        waitForIdle()
+        // 顶部概览一行同时覆盖三个平台的线路/图源数量
+        onNodeWithTag("settings-list").performScrollToNode(hasText("线路 / 图源"))
+        onNodeWithText(
+            "漫蛙 11 条 / 101 个 · JM 5 条 / 11 个 · 哔咔 2 条 / 3 个",
+            substring = true,
+        ).assertIsDisplayed()
+        onNodeWithText("11 条（配置 lines）").assertIsDisplayed()
+        onNodeWithText("101 个（配置 sources）").assertIsDisplayed()
+    }
+
+    @Test
+    fun `配置出现未知字段时给出提示`() = runComposeUiTest {
+        val state = newState()
+        state.configUnknownFieldsForTest(listOf("lines4", "sources4"))
+
+        setContent {
+            MaterialTheme {
+                SettingsScreen(
+                    state = state,
+                    onPinLine = {},
+                    onAutoSelect = {},
+                    onClearHistory = {},
+                    onClearDownloads = {},
+                    onRefreshConfig = {},
+                )
+            }
+        }
+
+        waitForIdle()
+        onNodeWithText("本版本还不认识的字段", substring = true).assertIsDisplayed()
+        onNodeWithText("lines4", substring = true).assertIsDisplayed()
+    }
+
     @Test
     fun `书架显示分类筛选条`() = runComposeUiTest {
         val dir = Files.createTempDirectory("zycomic-ui-cat")

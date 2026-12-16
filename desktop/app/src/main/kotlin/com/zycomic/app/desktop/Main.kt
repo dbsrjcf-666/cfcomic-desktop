@@ -30,7 +30,7 @@ import com.zycomic.app.desktop.ui.WindowTitleBar
 import com.zycomic.app.desktop.ui.AppRoot
 
 /** 构建标记：窗口标题里显示，方便确认跑的是哪一版。 */
-private const val BUILD_TAG = "build 1114e"
+private const val BUILD_TAG = "build 1121m"
 
 /**
  * 桌面端入口。
@@ -241,6 +241,49 @@ private fun startApp() = application {
                 false
             } else {
                 when (event.key) {
+                    // Ctrl+1 / Ctrl+2 切漫画/小说模式；Ctrl+R 刷新当前页
+                    Key.One -> {
+                        if (event.isCtrlPressed) {
+                            state.switchAppMode(com.zycomic.app.desktop.AppMode.COMIC)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Key.Two -> {
+                        if (event.isCtrlPressed) {
+                            state.switchAppMode(com.zycomic.app.desktop.AppMode.NOVEL)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Key.R -> {
+                        if (event.isCtrlPressed) {
+                            state.requestRefresh()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    // Ctrl+K 命令面板（搜书 / 跳页面 / 跑动作）
+                    Key.K -> {
+                        if (event.isCtrlPressed) {
+                            state.toggleCommandPalette()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    // 「/」聚焦搜索框（和浏览器/编辑器一致）
+                    Key.Slash -> {
+                        if (!event.isCtrlPressed) {
+                            state.requestSearchFocus()
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     Key.Escape -> {
                         when {
                             // 沉浸阅读时 Esc 先退出沉浸，不回上一页
@@ -448,7 +491,7 @@ private fun startApp() = application {
                     // 背景画在最外层：主界面和启动测速界面共用同一层背景
                     com.zycomic.app.desktop.ui.AppBackdrop(state, frostedShot)
                     // 启动测速：先把三个源的最佳线路跑出来，完成后再进主界面
-                    if (state.routesReady) {
+                    if (state.link.routesReady) {
                         AppRoot(state)
                     } else {
                         com.zycomic.app.desktop.ui.StartupScreen(state)

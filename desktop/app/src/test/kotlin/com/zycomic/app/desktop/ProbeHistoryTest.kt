@@ -35,7 +35,7 @@ class ProbeHistoryTest {
         val state = newState()
         state.recordProbeHistory("x", 50)
         state.clearProbeHistory()
-        assertEquals(0, state.probeHistoryCount)
+        assertEquals(0, state.link.probeHistoryCount)
         assertTrue(state.orderedByHistory(listOf("x")).isNotEmpty())
     }
 }

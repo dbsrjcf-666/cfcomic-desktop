@@ -22,6 +22,13 @@ data class JmListItem(
     val author: String,
 )
 
+/** `/promote` 的一个推荐板块。`id` 用于定位（26 = 连载更新）。 */
+data class JmPromoteSection(
+    val id: String,
+    val title: String,
+    val items: List<JmListItem>,
+)
+
 /** 周更期号（`/week` 返回的分期）。 */
 data class JmWeekIssue(
     val id: String,
@@ -180,26 +187,36 @@ class JmApi(
      * （同 Android 端 `JmBrowseParameters.hasComicPreview`）。
      * 页码是**零基**的，这里对外用 1 基，内部减 1。
      */
-    suspend fun promote(page: Int = 1): List<JmListItem> {
+    suspend fun promote(page: Int = 1): List<JmListItem> =
+        promoteSections(page).flatMap { it.items }.distinctBy { it.id }
+
+    /** 保留板块结构；随机本需要只从「连载更新」板块里抽。 */
+    suspend fun promoteSections(page: Int = 1): List<JmPromoteSection> {
         val element = getElement("/promote", listOf("page" to (page - 1).coerceAtLeast(0).toString()))
         val blocks = element as? JsonArray ?: throw IOException("JM /promote 响应不是 JSON 数组")
 
-        val result = mutableListOf<JmListItem>()
+        val result = mutableListOf<JmPromoteSection>()
         for (block in blocks) {
             val obj = block as? JsonObject ?: continue
             val type = obj.text("type")
             if (!(type == "promote" || type.contains("category_id"))) continue
 
+            val id = obj.text("id").takeIf { it.matches(Regex("\\d+")) } ?: continue
             val content = obj["content"] as? JsonArray ?: continue
-            for (element in content) {
-                val item = element as? JsonObject ?: continue
-                val id = item.text("id")
+            val items = content.mapNotNull { element ->
+                val item = element as? JsonObject ?: return@mapNotNull null
+                val albumId = item.text("id")
                 val name = item.text("name")
-                if (id.isBlank() || name.isBlank()) continue
-                result += JmListItem(id = id, name = name, author = item.text("author"))
+                if (albumId.isBlank() || name.isBlank()) return@mapNotNull null
+                JmListItem(id = albumId, name = name, author = item.text("author"))
             }
+            result += JmPromoteSection(
+                id = id,
+                title = obj.text("title").ifBlank { "板块 $id" },
+                items = items,
+            )
         }
-        return result.distinctBy { it.id }
+        return result
     }
     /**
      * 分类浏览（`/categories/filter`）。
@@ -340,11 +357,15 @@ object JmClients {
         .callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
         .build()
 
-    fun image(): OkHttpClient = OkHttpClient.Builder().applyProxy()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .callTimeout(120, TimeUnit.SECONDS)
-        .build()
+    /** 图片客户端：连接超时压到 4 秒，被墙的图源别让封面/正文图干等（同漫蛙）。 */
+    fun image(): OkHttpClient = ImageClientPool.get("jm-image") {
+        OkHttpClient.Builder().applyProxy()
+            .dispatcher(imageDispatcher())
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(45, TimeUnit.SECONDS)
+            .build()
+    }
 }
 /** JM 分类 slug（来自 Android 端 `JmBrowseParameters.confirmedCategorySlugs`）。 */
 object JmCategories {

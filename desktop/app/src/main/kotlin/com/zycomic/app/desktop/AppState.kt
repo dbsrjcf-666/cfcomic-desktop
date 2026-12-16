@@ -16,29 +16,40 @@ import com.zycomic.app.local.LocalLibrary
 import com.zycomic.app.plugin.DesktopSource
 import com.zycomic.app.plugin.PluginLoader
 import com.zycomic.app.plugin.PluginManga
+import com.zycomic.app.platform.PlatformCatalog
+import com.zycomic.app.desktop.ui.AUTO_SCROLL_SPEED_DEFAULT
+import com.zycomic.app.desktop.ui.TapZoneAction
+import com.zycomic.app.desktop.ui.clampAutoScrollSpeed
+import com.zycomic.app.platform.PlatformMeta
+import com.zycomic.app.platform.PlatformRankItem
+import com.zycomic.app.platform.PlatformRankRepo
+import com.zycomic.app.net.ManwaCookieJar
+import com.zycomic.app.net.ManwaUser
+import com.zycomic.app.net.ManwaWelfareData
 import com.zycomic.app.net.JmApi
 import com.zycomic.app.net.JmClients
+import com.zycomic.app.net.JmPromoteSection
 import com.zycomic.app.net.JmWeekIssue
 import com.zycomic.app.net.PicacgApi
 import com.zycomic.app.net.PicacgClients
 import com.zycomic.app.net.PicacgComic
 import com.zycomic.app.net.PicacgException
-import com.zycomic.app.net.PicacgHosts
 import com.zycomic.app.net.ResilientManwa
 import com.zycomic.app.security.SecretStore
 import com.zycomic.app.net.RouteConfigLoader
 import com.zycomic.app.net.RouteSelector
 import com.zycomic.app.reader.ChapterUrls
+import com.zycomic.app.storage.ContentKindValue
 import com.zycomic.app.storage.LibraryStore
 import com.zycomic.app.storage.ReadStats
 import com.zycomic.app.storage.ShelfItem
+import kotlinx.serialization.encodeToString
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -48,6 +59,13 @@ import kotlinx.coroutines.withContext
  * - PAGED：单页，左右翻页（横版/整页内容更合适）。
  */
 enum class ReaderMode { WEBTOON, PAGED }
+
+/** 阅读滤镜：原图 / 黑白（灰度）/ 反色（夜间看白底漫画不刺眼）。 */
+enum class ReaderFilter(val label: String) {
+    NORMAL("原图"),
+    GRAYSCALE("黑白"),
+    INVERT("反色"),
+}
 
 /** 阅读器键盘命令（窗口层拦截后发给 ReaderScreen）。 */
 enum class ReaderCommand { PREV, NEXT, HOME, END, SCROLL_UP, SCROLL_DOWN }
@@ -86,14 +104,6 @@ enum class ThemeMode { DARK, LIGHT }
 /** 书名显示位置。 */
 
 /** 列表显示模式。 */
-/** 启动测速里一个源的进度。 */
-data class RouteStep(
-    val name: String,
-    val status: String,
-    val detail: String = "",
-    val done: Boolean = false,
-)
-
 enum class ViewMode { GRID, LIST }
 /** 应用主模式：看漫画 / 看小说。 */
 enum class AppMode { COMIC, NOVEL }
@@ -201,10 +211,188 @@ class AppState(
     downloadScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
     /** 下载目录可注入，便于自检时用临时目录、不污染用户真实下载。 */
     downloadStore: DownloadStore = DownloadStore(),
+    /** 启动测速的真实实现；测试里注入假实现即可离线跑完整流程。 */
+    private val platformProber: PlatformProber = RealPlatformProber,
+    /** 可注入时钟：快测缓存过期、界面剩余时间都走它。 */
+    private val clock: () -> Long = System::currentTimeMillis,
+    /** 线路配置加载；测试里注入固定配置，避免联网。 */
+    private val routeConfigLoader: suspend () -> com.zycomic.app.net.RemoteRouteConfig? = {
+        runCatching { com.zycomic.app.net.RouteConfigLoader.load() }.getOrNull()
+    },
+    /** 宇总排行抓取；测试里注入假数据，避免联网。 */
+    private val rankFetcher: suspend (PlatformMeta, String) -> List<PlatformRankItem> = { platform, sub ->
+        PlatformRankRepo.fetch(platform, sub)
+    },
+    /** 本机加密密钥来源；测试里注入固定密钥，避免写用户目录的 secret.key。 */
+    private val secretKeyProvider: () -> ByteArray = { SecretStore.loadOrCreateKey() },
 ) {
 
     /** 下载队列。UI 直接 collect 它的 tasks。 */
     val downloads: DownloadManager = DownloadManager(downloadStore, downloadScope)
+
+    /**
+     * 已下载结果被删除/清空时递增，供书架等页面重新扫盘（scan 结果不在 core 里缓存）。
+     * 只在内存里：重启后书架首次挂载本来就会重新扫盘。
+     */
+    var downloadsRevision by mutableStateOf(0)
+        private set
+
+    fun invalidateDownloads() {
+        downloadsRevision++
+    }
+
+    /** 内容源的连接 / 线路 / 测速会话（状态与判定都在这，AppState 只做编排）。 */
+    val link: SourceSession = SourceSession()
+
+    /**
+     * 漫蛙登录态的 cookie 容器（所有线路域名共用）。
+     *
+     * 站点用 cookie 维持会话，登录成功后服务端下发 `uid` 等 cookie；
+     * 变化时立刻写入 `app_state.manwa_cookies`，重启后自动恢复登录。
+     */
+    private val manwaCookies = ManwaCookieJar(
+        clock = clock,
+        onChange = { text -> persistManwaCookies(text) },
+    )
+
+    /**
+     * 漫蛙 cookie 落盘：cookie 就是登录会话（拿去就能冒用账号），用本机密钥加密后存，
+     * 不再明文躺在 `app_state` 里；清空（登出）直接写空串。
+     */
+    internal fun persistManwaCookies(text: String) {
+        runCatching {
+            if (text.isBlank()) {
+                store.putState(KEY_MANWA_COOKIES, "")
+            } else {
+                store.putState(KEY_MANWA_COOKIES, SecretStore.encrypt(text, secretKey))
+            }
+        }
+    }
+
+    /** 读回 cookie：兼容旧版本存的明文（读到就顺手改成密文）。 */
+    internal fun restoreManwaCookies() {
+        val raw = runCatching { store.getState(KEY_MANWA_COOKIES) }.getOrNull().orEmpty()
+        if (raw.isBlank()) return
+        val plain = runCatching { SecretStore.decrypt(raw, secretKey) }.getOrNull()
+        if (plain != null) {
+            manwaCookies.restore(plain)
+        } else {
+            // 旧版本明文存的 cookie：照常恢复，再就地加密写回
+            manwaCookies.restore(raw)
+            persistManwaCookies(raw)
+        }
+    }
+
+    /** 测试用：读当前内存里的漫蛙 cookie 值。 */
+    internal fun manwaCookieValueForTest(name: String): String? = manwaCookies.value(name)
+
+    /** 当前登录的漫蛙账号（null = 未登录）。 */
+    var manwaUser by mutableStateOf<ManwaUser?>(null)
+        private set
+
+    /** 是否已登录漫蛙。 */
+    val manwaLoggedIn: Boolean get() = manwaUser != null
+
+    /** 正在登录/登出，避免重复点击。 */
+    var manwaAccountBusy by mutableStateOf(false)
+        private set
+
+    /** 最近一次签到结果（积分 / 连续天数 / 签到日历）；null = 本机还没有记录。 */
+    var manwaWelfare by mutableStateOf<ManwaWelfareData?>(null)
+        private set
+
+    /** 最近一次签到时的本地日期（`yyyy-MM-dd`），用来判断"今天签没签"。 */
+    var manwaSignDate by mutableStateOf("")
+        private set
+
+    var manwaSigning by mutableStateOf(false)
+        private set
+
+    /** 今天是否已签到（以本机日期为准，站点日历只做展示）。 */
+    val manwaSignedToday: Boolean get() = manwaSignDate == todayIso()
+
+    /** 当前内容源（持久化在 app_state.content_source，实际存在 [link]）。 */
+    var source: ContentSource
+        get() = link.selected
+        private set(value) { link.selected = value }
+
+    // ---------- 源状态转发（UI/测试沿用 AppState 入口，实现都在 SourceSession） ----------
+    fun isSourceEnabled(target: ContentSource): Boolean = link.isSourceEnabled(target)
+
+    fun enabledNetworkSources(): List<ContentSource> = link.enabledNetworkSources()
+
+    fun probeHistoryOf(line: String): Long? = link.probeHistoryOf(line)
+
+    fun orderedByHistory(pool: List<String>): List<String> = link.orderedByHistory(pool)
+
+    fun recordProbeHistory(line: String, millis: Long) = link.recordProbeHistory(line, millis)
+
+    fun clearProbeHistory() = link.clearProbeHistory()
+
+    fun fastProbeCacheFresh(now: Long = clock()): Boolean = link.fastProbeCacheFresh(now)
+
+    fun fastProbeCacheRemaining(now: Long = clock()): Long = link.fastProbeCacheRemaining(now)
+
+    fun imageProbesFor(platform: String): List<ImageHostProbe> = link.imageProbesFor(platform)
+
+    fun refreshImageHostGroups() = link.refreshImageHostGroups()
+
+    private fun markFullProbeDone() = link.markFullProbeDone()
+
+    /** 当前源是否已经有可用连接（本地/插件源由 AppState 判断）。 */
+    private fun hasLiveClient(target: ContentSource): Boolean = when (target) {
+        ContentSource.PLUGIN -> activePlugin != null
+        ContentSource.LOCAL -> true
+        else -> link.hasLiveClient(target)
+    }
+
+    /** 切源/关闭平台时清掉当前源相关的运行态（不影响书架、设置）。 */
+    private fun clearSourceRuntime() {
+        resetListState()
+        link.clearRuntime()
+    }
+
+    /**
+     * 测一组图源并记录明细，返回最快的一个。
+     *
+     * 之前只用 `pickImageHost`，失败时什么都看不到，设置页就只剩「未测速」。
+     */
+    private suspend fun probeImageHostsFor(platform: String, hosts: List<String>): Pair<String, Long>? {
+        if (hosts.isEmpty()) return null
+        val results = probeSafely({ platformProber.probeImageHosts(hosts, 3_000) }, emptyList())
+        if (results.isEmpty()) return null
+        link.putImageProbes(platform, results.map { (host, ms) -> ImageHostProbe(platform, host, ms) })
+        val best = results.filter { it.second != null }.minByOrNull { it.second ?: Long.MAX_VALUE }
+        return best?.let { (host, ms) -> host to (ms ?: 0L) }
+    }
+
+    /** 当前 JM 线路：正在用时是实际线路，否则是测速缓存。 */
+    val currentJmLine: String get() = link.currentLine(ContentSource.JM)
+
+    /** 当前 PicACG 线路。 */
+    val currentPicacgLine: String get() = link.currentLine(ContentSource.PICACG)
+
+    /** 小说会话的壳层回调：导航、提示、错误、书架刷新都接回 AppState。 */
+    private val novelHost = object : NovelHost {
+        override fun libraryStore(): LibraryStore = store
+        override fun notify(message: String) = showNotice(message)
+        override fun currentError(): String? = error
+        override fun reportError(message: String?) { error = message }
+        override fun currentScreen(): Screen = screen
+        override fun replaceScreen(screen: Screen) { this@AppState.screen = screen }
+        override fun navigateTo(screen: Screen) = go(screen)
+        override fun reloadLibrary() = refreshLibrary()
+        override fun searchBoxText(): String = searchBoxText
+        override fun setSearchBoxText(text: String) { searchBoxText = text }
+        override fun recordSearchHistory(keyword: String) = this@AppState.recordSearchHistory(keyword)
+        override fun isOnShelf(mangaId: String): Boolean = this@AppState.isOnShelf(mangaId)
+        override fun removeFromShelf(mangaId: String) = this@AppState.removeFromShelf(mangaId)
+        override fun setAppMode(mode: AppMode) { this@AppState.appMode = mode }
+        override fun backgroundScope(): kotlinx.coroutines.CoroutineScope = this@AppState.backgroundScope
+    }
+
+    /** 小说模式的会话状态与动作（与漫画状态分开管理）。 */
+    val novel: NovelSession = NovelSession().also { it.host = novelHost }
 
     var screen by mutableStateOf<Screen>(Screen.Browse)
         private set
@@ -214,9 +402,10 @@ class AppState(
 
     var error by mutableStateOf<String?>(null)
 
-    /** 当前选中的接口线路，显示在顶栏。 */
-    var line by mutableStateOf<String?>(null)
-        private set
+    /** 当前选中的接口线路，显示在顶栏（实际存在 [link]）。 */
+    var line: String?
+        get() = link.line
+        private set(value) { link.line = value }
 
     var rank by mutableStateOf<List<Manga>>(emptyList())
         private set
@@ -235,6 +424,14 @@ class AppState(
     var searchHasMore by mutableStateOf(true)
         private set
 
+    /** 搜索页状态筛选（仅内存态）：空串=全部，其余「连载」/「完结」。 */
+    var searchEndFilter by mutableStateOf("")
+        private set
+
+    /** 搜索页排序（仅内存态）。 */
+    var searchSort by mutableStateOf(SearchSort.DEFAULT)
+        private set
+
     /** 正在追加下一页（与首次加载区分，避免整屏被 loading 遮住）。 */
     var loadingMore by mutableStateOf(false)
         private set
@@ -242,19 +439,45 @@ class AppState(
     var results by mutableStateOf<List<Manga>>(emptyList())
         private set
 
+    /** 应用筛选/排序后的搜索结果；分页和空态判断仍以未过滤的 [results] 为准。 */
+    val visibleSearchResults: List<Manga>
+        get() = filterAndSortSearchResults(
+            results,
+            // 无状态数据的源隐藏状态筛选，避免旧筛选项把结果过滤成 0 条死路
+            if (hasSearchStateData(results)) searchEndFilter else "",
+            searchSort,
+        )
+
+    fun switchSearchEndFilter(value: String) {
+        val normalized = when (value.trim()) {
+            "连载", "完结" -> value.trim()
+            else -> ""
+        }
+        searchEndFilter = if (hasSearchStateData(results)) normalized else ""
+        pruneBrowseSelectionToVisible()
+    }
+
+    fun switchSearchSort(value: SearchSort) {
+        searchSort = value
+        pruneBrowseSelectionToVisible()
+    }
+
     /** 是否有耗时操作在进行（启动探测、搜索、开章节）。 */
     var busy by mutableStateOf(false)
+
+    /**
+     * 是否显示全屏 loading 遮罩。
+     *
+     * 浏览/搜索页的列表自己有内联「加载中…」，再叠一层全屏遮罩就是两个重复的加载提示；
+     * 所以列表页交给列表自己显示，遮罩只用于连接线路、打开章节这类整屏阻塞操作。
+     */
+    val showBlockingOverlay: Boolean
+        get() = busy && screen != Screen.Browse && screen != Screen.Search
 
     // ---------- 书架 ----------
     var shelfItems by mutableStateOf<List<ShelfItem>>(emptyList())
         private set
     var recentItems by mutableStateOf<List<ShelfItem>>(emptyList())
-        private set
-    /** 小说书架（和漫画完全分开）。 */
-    var novelShelfItems by mutableStateOf<List<ShelfItem>>(emptyList())
-        private set
-    /** 小说历史（未加入书架的小说阅读记录）。 */
-    var novelRecentItems by mutableStateOf<List<ShelfItem>>(emptyList())
         private set
 
     /** 漫画/小说各自的返回栈：切模式不会串。 */
@@ -285,15 +508,26 @@ class AppState(
 
     val canGoBack: Boolean get() = stackForNovel().isNotEmpty()
 
-    private var session: ResilientManwa? = null
-    private var jm: JmApi? = null
-    private var picacg: PicacgApi? = null
+    /** 各源已建立的客户端（实际存在 [link]，这里保留短名方便调用）。 */
+    private var session: ResilientManwa?
+        get() = link.manwa
+        set(value) { link.manwa = value }
+    private var jm: JmApi?
+        get() = link.jm
+        set(value) { link.jm = value }
+    private var picacg: PicacgApi?
+        get() = link.picacg
+        set(value) { link.picacg = value }
     private var picacgToken: String? = null
 
     /** 章节 id -> (漫画 id, 话序号)，PicACG 的图片接口需要序号。 */
     private val picacgChapterIndex = mutableMapOf<String, Pair<String, Int>>()
-    private var jmImageHost: String = ""
-    private var booted = false
+    private var jmImageHost: String
+        get() = link.jmImageHost
+        set(value) { link.jmImageHost = value }
+    private var booted: Boolean
+        get() = link.booted
+        set(value) { link.booted = value }
 
     /** 启动流程是否已完成（界面用它决定是否还显示"正在连接线路"）。 */
     val isBooted: Boolean get() = booted
@@ -314,18 +548,14 @@ class AppState(
         const val KEY_READER_MODE = "reader_mode"
         const val KEY_PINNED_LINE = "pinned_line"
 
-        /** PicACG 图片/封面用的内容域名（取自 Android 端 imageHosts 第一个）。 */
-        const val PICACG_IMAGE_HOST = "storage-b.go2778.com"
 
-        /** 哔咔图源候选（测速从这里挑）。 */
-        val PICACG_IMAGE_CANDIDATES = listOf(
-            "storage-b.go2778.com",
-            "storage-b.safedatapl.com",
-            "storage1.picacomic.com",
-        )
+        /** 哔咔图源候选（按手机端实测耗时排序，测速从这里挑）。 */
         const val KEY_CONTENT_SOURCE = "content_source"
+        const val KEY_BROWSE_TABS = "browse_tabs"
         const val KEY_SHELF_SORT = "shelf_sort"
         const val KEY_SHELF_DISPLAY = "shelf_display"
+        const val KEY_SHELF_HIDDEN = "shelf_hidden_ids"
+        const val KEY_SHELF_HIDE_PWD = "shelf_hide_pwd"
         const val KEY_THEME = "theme_mode"
         const val KEY_ACCENT = "theme_accent"
         const val KEY_FROSTED = "window_frosted"
@@ -345,6 +575,10 @@ class AppState(
         const val KEY_PLAN_JM_IMAGE = "plan_jm_image"
         const val KEY_PLAN_PICACG_IMAGE = "plan_picacg_image"
         const val KEY_PROBE_HISTORY = "probe_history"
+        const val KEY_LAST_FULL_PROBE = "last_full_probe_at"
+        const val KEY_MANWA_ENABLED = "manwa_enabled"
+        const val KEY_JM_ENABLED = "jm_enabled"
+        const val KEY_PICACG_ENABLED = "picacg_enabled"
         const val KEY_NOVEL_FONT = "novel_font_size"
         const val KEY_NOVEL_RULES = "novel_rules"
         const val KEY_NOVEL_BOOKMARKS = "novel_bookmarks"
@@ -361,6 +595,17 @@ class AppState(
         const val KEY_NOVEL_SOURCE = "novel_source_index"
         const val KEY_READER_BRIGHTNESS = "reader_brightness"
         const val KEY_READER_CROP = "reader_crop"
+        const val KEY_READER_PRELOAD = "reader_preload_chapter"
+        const val KEY_READER_PRELOAD_NEXT = "reader_preload_next"
+        const val KEY_READER_PRELOAD_CONCURRENCY = "reader_preload_concurrency"
+        const val KEY_READER_PRELOAD_PAGES = "reader_preload_next_pages"
+        const val KEY_READER_AUTO_SCROLL_SPEED = "reader_auto_scroll_speed"
+        const val KEY_READER_ZOOM = "reader_zoom"
+        const val KEY_READER_FILTER = "reader_filter"
+        const val KEY_READER_PAGE_ANIMATION = "reader_page_animation"
+        const val KEY_READER_TAP_LEFT = "reader_tap_left"
+        const val KEY_READER_TAP_CENTER = "reader_tap_center"
+        const val KEY_READER_TAP_RIGHT = "reader_tap_right"
         const val KEY_NOVEL_LINE_HEIGHT = "novel_line_height"
         const val KEY_NOVEL_MARGIN = "novel_margin"
         const val KEY_NOVEL_THEME = "novel_theme"
@@ -374,6 +619,10 @@ class AppState(
         const val KEY_DOUBLE_PAGE = "reader_double_page"
         const val KEY_RTL = "reader_rtl"
         const val KEY_PICACG_TOKEN = "picacg_token"
+        const val KEY_MANWA_COOKIES = "manwa_cookies"
+        const val KEY_MANWA_USER = "manwa_user"
+        const val KEY_MANWA_WELFARE = "manwa_welfare"
+        const val KEY_MANWA_SIGN_DATE = "manwa_sign_date"
         const val KEY_PICACG_EMAIL = "picacg_email"
         const val KEY_PICACG_PASSWORD = "picacg_password"     // AES-GCM 加密后的密文
         const val KEY_PICACG_REMEMBER = "picacg_remember"
@@ -443,7 +692,10 @@ class AppState(
         private set
 
     /** 当前使用的 PicACG 线路（和漫蛙的 line 分开记）。 */
-    private var picacgHost: String? = null
+    /** 当前使用的 PicACG 线路（和漫蛙的 line 分开记；实际存在 [link]）。 */
+    private var picacgHost: String?
+        get() = link.picacgHost
+        set(value) { link.picacgHost = value }
 
     /** PicACG 分类（首次进入哔咔源时加载）。 */
     var picacgCategories by mutableStateOf<List<com.zycomic.app.net.PicacgCategory>>(emptyList())
@@ -454,15 +706,53 @@ class AppState(
         private set
 
     /** 当前内容源，持久化在 app_state.content_source。 */
-    var source by mutableStateOf(ContentSource.MANWA)
+
+    /** 三个网络平台是否启用；关闭后不参与启动测速，也不出现在浏览/全局搜索里。 */
+
+
+
+
+    /** 浏览页可配置标签页；持久化在 app_state.browse_tabs。 */
+    var browseTabs by mutableStateOf(defaultBrowseTabs())
         private set
+
+    /** 当前选中的标签页；null 表示用户用源切换条临时切到了某个源。 */
+    var activeBrowseTabId by mutableStateOf<String?>(DEFAULT_BROWSE_TAB_ID)
+        private set
+
+    val activeBrowseTab: BrowseTab?
+        get() = browseTabs.firstOrNull { it.id == activeBrowseTabId }
+
+    /** 宇总排行当前平台/子榜与数据。 */
+    var yuzongPlatformId by mutableStateOf("BILIBILI")
+        private set
+
+    var yuzongSubId by mutableStateOf("1")
+        private set
+
+    var yuzongItems by mutableStateOf<List<PlatformRankItem>>(emptyList())
+        private set
+
+    var yuzongLoading by mutableStateOf(false)
+        private set
+
+    var yuzongError by mutableStateOf<String?>(null)
+        private set
+
+    val yuzongPlatform: PlatformMeta
+        get() = PlatformCatalog.byId(yuzongPlatformId)
+
+    /** 禁漫号跳转/随机本正在请求，避免重复点击。 */
+    var jmJumpBusy by mutableStateOf(false)
+        private set
+
+    private var jmPromoteSectionsCache: List<JmPromoteSection> = emptyList()
+    private var jmPromoteSectionsAt = 0L
+    private var lastRandomJmAlbumId: String? = null
 
     /** 配置里的全部线路（设置页展示用）。 */
-    var availableLines by mutableStateOf<List<String>>(emptyList())
 
     /** JM 线路（配置里的 lines2）。 */
-    var availableLines2 by mutableStateOf<List<String>>(emptyList())
-        private set
 
     /** 用户固定的线路；null 表示自动选最快。 */
     var pinnedLine by mutableStateOf<String?>(null)
@@ -472,9 +762,41 @@ class AppState(
     var configVersion by mutableStateOf(0)
         private set
 
+    /** 配置里本版本不认识的顶层字段（例如以后新增的 `lines4`），设置页据此提示。 */
+    var configUnknownFields by mutableStateOf<List<String>>(emptyList())
+        private set
+
     /** 配置是否来自 jar 内置快照（可能过期）。 */
     var configIsBundled by mutableStateOf(false)
         private set
+
+    /**
+     * 远端配置的发布时间（`doh.json` 的 `updated_at`），原样保存不做格式假设。
+     * 内置快照走本地资源，可能没有该字段，此时为空白。
+     */
+    var configUpdatedAt by mutableStateOf("")
+        private set
+
+    /**
+     * 本地用户副本的落盘时间（`%APPDATA%\ZYComic\doh.json` 的修改时间）。
+     *
+     * 与 [configUpdatedAt] 分开：前者是配置作者发布的时刻，后者是这台机器实际取到配置的时刻。
+     * 内置快照没有本地副本，此时为空白。
+     */
+    var configFetchedAt by mutableStateOf("")
+        private set
+
+    /** 配置状态一句话摘要，供设置页与启动页复用。 */
+    val configStatusText: String
+        get() {
+            val source = if (configIsBundled) "内置快照" else "远端"
+            // 只留日期，ISO 时间戳（带时区与秒）会把整行撑爆
+            val published = configUpdatedAt.substringBefore('T').ifBlank { configUpdatedAt }
+            val parts = mutableListOf("v$configVersion", source)
+            published.takeIf { it.isNotBlank() }?.let { parts += "发布于 $it" }
+            configFetchedAt.takeIf { it.isNotBlank() }?.let { parts += "本地 $it" }
+            return parts.joinToString(" · ")
+        }
 
     /** 换源：候选结果与加载状态。 */
     var migrationCandidates by mutableStateOf<List<SearchHit>>(emptyList())
@@ -583,9 +905,156 @@ class AppState(
     var readerCropBorders by mutableStateOf(false)
         private set
 
+    /** 阅读时预加载整章图片（只下字节进磁盘缓存，不解码）。 */
+    var readerPreloadChapter by mutableStateOf(true)
+        private set
+
+    /** 读到本章末尾时顺带预热下一话前几页。 */
+    var readerPreloadNextChapter by mutableStateOf(true)
+        private set
+
+    fun switchReaderPreload(enabled: Boolean) {
+        readerPreloadChapter = enabled
+        runCatching { store.putState(KEY_READER_PRELOAD, if (enabled) "1" else "0") }
+    }
+
+    fun switchReaderPreloadNext(enabled: Boolean) {
+        readerPreloadNextChapter = enabled
+        runCatching { store.putState(KEY_READER_PRELOAD_NEXT, if (enabled) "1" else "0") }
+    }
+
+    /** 整章预取的并发数（1..6）。 */
+    var readerPrefetchConcurrency by mutableStateOf(READER_PREFETCH_CONCURRENCY_DEFAULT)
+        private set
+
+    fun switchReaderPrefetchConcurrency(value: Int) {
+        readerPrefetchConcurrency = value.coerceIn(
+            READER_PREFETCH_CONCURRENCY_MIN,
+            READER_PREFETCH_CONCURRENCY_MAX,
+        )
+        runCatching { store.putState(KEY_READER_PRELOAD_CONCURRENCY, readerPrefetchConcurrency.toString()) }
+    }
+
+    /** 条漫自动滚动速度档（1..5，默认 3）；开关本身不持久化。 */
+    var readerAutoScrollSpeed by mutableStateOf(AUTO_SCROLL_SPEED_DEFAULT)
+        private set
+
+    fun switchReaderAutoScrollSpeed(speed: Int) {
+        readerAutoScrollSpeed = clampAutoScrollSpeed(speed)
+        runCatching { store.putState(KEY_READER_AUTO_SCROLL_SPEED, readerAutoScrollSpeed.toString()) }
+    }
+
+    /** 下一话预热页数（3..30）。 */
+    var nextChapterPrefetchPages by mutableStateOf(NEXT_PREFETCH_PAGES_DEFAULT)
+        private set
+
+    fun switchNextChapterPrefetchPages(value: Int) {
+        nextChapterPrefetchPages = value.coerceIn(NEXT_PREFETCH_PAGES_MIN, NEXT_PREFETCH_PAGES_MAX)
+        runCatching { store.putState(KEY_READER_PRELOAD_PAGES, nextChapterPrefetchPages.toString()) }
+    }
+
     fun switchReaderCrop(enabled: Boolean) {
         readerCropBorders = enabled
         runCatching { store.putState(KEY_READER_CROP, if (enabled) "1" else "0") }
+    }
+
+    /**
+     * 阅读缩放：1.0 原尺寸；<1 让图片变窄（条漫一屏看得更多）；>1 放大。
+     *
+     * 按 5% 一档对齐并持久化，这样「连续阅读时想小一点」只需要设一次，
+     * 换话/重启后仍是这个缩放，不用每章重新调。
+     */
+    var readerZoom by mutableStateOf(READER_ZOOM_DEFAULT)
+        private set
+
+    fun switchReaderZoom(value: Float) {
+        val clamped = value.coerceIn(READER_ZOOM_MIN, READER_ZOOM_MAX)
+        val rounded = (kotlin.math.round(clamped * 20f) / 20f).coerceIn(READER_ZOOM_MIN, READER_ZOOM_MAX)
+        if (rounded == readerZoom) return
+        readerZoom = rounded
+        runCatching { store.putState(KEY_READER_ZOOM, rounded.toString()) }
+    }
+
+    fun zoomReaderBy(delta: Float) = switchReaderZoom(readerZoom + delta)
+
+    fun resetReaderZoom() = switchReaderZoom(READER_ZOOM_DEFAULT)
+
+    /** 阅读滤镜：原图 / 黑白 / 反色。 */
+    var readerFilter by mutableStateOf(ReaderFilter.NORMAL)
+        private set
+
+    fun switchReaderFilter(filter: ReaderFilter) {
+        readerFilter = filter
+        runCatching { store.putState(KEY_READER_FILTER, filter.name) }
+    }
+
+    /** 顶栏滤镜按钮用：原图 → 黑白 → 反色 → 原图。 */
+    fun cycleReaderFilter() {
+        val items = ReaderFilter.entries
+        switchReaderFilter(items[(items.indexOf(readerFilter) + 1) % items.size])
+    }
+
+    /** 分页模式翻页是否带动画（关掉后键盘/点击翻页是瞬切，翻得快时更干脆）。 */
+    var readerPageAnimation by mutableStateOf(true)
+        private set
+
+    fun switchReaderPageAnimation(enabled: Boolean) {
+        readerPageAnimation = enabled
+        runCatching { store.putState(KEY_READER_PAGE_ANIMATION, if (enabled) "1" else "0") }
+    }
+
+    /** 分页模式点击区动作：默认保持 左=上一页 / 中=无 / 右=下一页。 */
+    internal var readerTapLeft by mutableStateOf(TapZoneAction.PREV)
+        private set
+    internal var readerTapCenter by mutableStateOf(TapZoneAction.NONE)
+        private set
+    internal var readerTapRight by mutableStateOf(TapZoneAction.NEXT)
+        private set
+
+    internal fun switchReaderTapLeft(action: TapZoneAction) {
+        readerTapLeft = action
+        runCatching { store.putState(KEY_READER_TAP_LEFT, action.name) }
+    }
+
+    internal fun switchReaderTapCenter(action: TapZoneAction) {
+        readerTapCenter = action
+        runCatching { store.putState(KEY_READER_TAP_CENTER, action.name) }
+    }
+
+    internal fun switchReaderTapRight(action: TapZoneAction) {
+        readerTapRight = action
+        runCatching { store.putState(KEY_READER_TAP_RIGHT, action.name) }
+    }
+
+    /**
+     * 保存阅读器当前页图片到本地。
+     *
+     * 默认落到「图片\CFComic\<书名>\<章节>_<页码>.<扩展名>」；[dir] 可覆盖（测试用）。
+     * 返回保存后的完整路径；取不到图或写盘失败返回 null。
+     */
+    suspend fun saveReaderPage(
+        reader: Screen.Reader,
+        pageIndex: Int,
+        dir: java.nio.file.Path = defaultReaderSaveDir(),
+    ): String? {
+        val url = reader.pages.getOrNull(pageIndex) ?: return null
+        val bytes = withContext(kotlinx.coroutines.Dispatchers.IO) {
+            if (url.startsWith("file:")) {
+                runCatching { java.nio.file.Files.readAllBytes(java.nio.file.Path.of(java.net.URI(url))) }.getOrNull()
+            } else {
+                com.zycomic.app.desktop.ui.ImageDiskCache.read(url)
+                    ?: com.zycomic.app.desktop.ui.fetchImageBytes(url)
+            }
+        } ?: return null
+        return withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                val folder = dir.resolve(safeFileName(reader.mangaTitle))
+                java.nio.file.Files.createDirectories(folder)
+                val file = folder.resolve("${safeFileName(reader.chapterName)}_${pageIndex + 1}${imageExtOf(bytes)}")
+                java.nio.file.Files.write(file, bytes)
+                file.toString()
+            }.getOrNull()
+        }
     }
 
     /** 待处理的阅读器命令（窗口层按键 → ReaderScreen）。 */
@@ -621,23 +1090,9 @@ class AppState(
     var shelfMode by mutableStateOf(AppMode.COMIC)
 
     /** 从 URL 导入书源的进度/结果。 */
-    var novelImporting by mutableStateOf(false)
-        private set
-    var novelImportResult by mutableStateOf("")
-        private set
 
     /** 书源测试结果（小说设置页显示）。 */
-    var novelTestResult by mutableStateOf("")
-        private set
 
-    /** 测一下书源是否可用：搜索固定关键词。 */
-    suspend fun testNovelSource() {
-        novelTestResult = "测试中…"
-        novelTestResult = runCatching {
-            val hits = novelSource.search("斗破苍穹")
-            if (hits.isEmpty()) "连接正常，但没搜到结果（可能被反爬）" else "连接正常：搜到 ${hits.size} 条"
-        }.getOrElse { "连接失败：${it.message ?: it::class.simpleName}" }
-    }
 
     /** 切换漫画/小说模式：小说进搜索页，漫画回浏览页。 */
     fun switchAppMode(mode: AppMode) {
@@ -655,47 +1110,14 @@ class AppState(
                 if (!isNovelScreen(target)) target else Screen.Browse
         }
         // 重启后小说正文没缓存，直接进阅读器会是空白：回搜索页
-        this.screen = if (safe is Screen.NovelReader && novelContent.isBlank()) Screen.NovelBrowse else safe
+        this.screen = if (safe is Screen.NovelReader && novel.content.isBlank()) Screen.NovelBrowse else safe
     }
 
     /** 已安装的书源规则（内置笔趣阁 + 用户导入）。 */
-    var novelRules by mutableStateOf<List<com.zycomic.app.novel.NovelRule>>(emptyList())
-        private set
-
-    /** 当前选中的书源下标。 */
-    var activeNovelRuleIndex by mutableStateOf(0)
-        private set
 
     /** 当前书源（规则驱动）。 */
-    val novelSource: com.zycomic.app.novel.NovelSource
-        get() = com.zycomic.app.novel.RuleNovelSource(
-            novelRules.getOrElse(activeNovelRuleIndex) { com.zycomic.app.novel.BUILTIN_BQG_RULE },
-        )
+    val novelSource: com.zycomic.app.novel.NovelSource get() = novel.source
 
-    /** 按书的 URL 选源：本地 TXT 走文件解析，其余走当前在线书源（外挂离线缓存）。 */
-    fun sourceForUrl(url: String): com.zycomic.app.novel.NovelSource =
-        if (com.zycomic.app.novel.TxtNovelSource.isTxtUrl(url)) {
-            com.zycomic.app.novel.TxtNovelSource(com.zycomic.app.novel.TxtNovelSource.pathOf(url))
-        } else if (com.zycomic.app.novel.EpubNovelSource.isEpubUrl(url)) {
-            com.zycomic.app.novel.EpubNovelSource(com.zycomic.app.novel.EpubNovelSource.pathOf(url))
-        } else {
-            com.zycomic.app.novel.CachedNovelSource(novelSource, url.substringBefore('#'))
-        }
-
-    fun selectNovelRule(index: Int) {
-        if (index !in novelRules.indices) return
-        val changed = index != activeNovelRuleIndex
-        activeNovelRuleIndex = index
-        runCatching { store.putState(KEY_NOVEL_SOURCE, index.toString()) }
-        if (changed) {
-            // 切源后旧列表/结果都是上一个源的，必须清掉重拉，否则会看到空白或混源
-            novelBrowseItems = emptyList()
-            novelResults = emptyList()
-            novelBrowseHint = ""
-            novelBrowseTitle = "推荐"
-            backgroundScope.launch { loadNovelBrowse() }
-        }
-    }
 
     /** 内置书源（笔趣阁 + 打包的推荐源）排在前面，用户导入的排后面。 */
     private fun mergePresetRules(stored: List<com.zycomic.app.novel.NovelRule>): List<com.zycomic.app.novel.NovelRule> {
@@ -716,93 +1138,7 @@ class AppState(
         return listOf(builtin) + extra.map { it.copy(builtin = true) }
     }
 
-    /**
-     * 导入书源；返回错误信息（null = 成功）。
-     *
-     * 两种格式都吃：本项目规则（name/baseUrls/...）和「阅读/Legado」书源
-     * （bookSourceName/ruleSearch/...）。
-     */
-    fun addNovelRule(json: String): String? {
-        val raw = json.trim()
 
-        // 先按本项目格式试
-        val own = runCatching {
-            com.zycomic.app.novel.NovelRuleJson.decodeFromString<com.zycomic.app.novel.NovelRule>(raw)
-        }.getOrNull()
-        if (own != null && own.baseUrls.isNotEmpty()) {
-            return addRuleInternal(own.copy(builtin = false))
-        }
-
-        // 再按 Legado 格式试
-        val converted = com.zycomic.app.novel.LegadoConverter.convertMany(raw)
-        if (converted.isEmpty()) return "JSON 解析失败：既不是本项目规则，也不是 Legado 书源"
-        val ok = converted.mapNotNull { it.rule }
-        if (ok.isEmpty()) {
-            val reason = converted.firstOrNull()?.warnings?.joinToString("；").orEmpty()
-            return "这个书源无法转换：$reason"
-        }
-        val errors = mutableListOf<String>()
-        ok.forEach { rule ->
-            addRuleInternal(rule)?.let { errors += it }
-        }
-        val warnings = converted.flatMap { it.warnings }.distinct()
-        if (warnings.isNotEmpty()) {
-            showNotice("已导入 ${ok.size} 个书源；部分规则不支持：" + warnings.take(3).joinToString("；"))
-        } else {
-            showNotice("已导入 ${ok.size} 个 Legado 书源")
-        }
-        return null
-    }
-
-    /** 从 URL 导入（支持 GitHub raw / jsDelivr / 普通链接，数组与单个都行）。 */
-    suspend fun importNovelRulesFromUrl(url: String): String? {
-        if (url.isBlank()) return "请填写书源地址"
-        novelImporting = true
-        novelImportResult = "下载中…"
-        try {
-            val json = runCatching { com.zycomic.app.novel.NovelSourceFetcher.fetch(url) }
-                .getOrElse {
-                    novelImportResult = "下载失败：${it.message ?: it::class.simpleName}"
-                    return novelImportResult
-                }
-            novelImportResult = "已下载 ${json.length / 1024} KB，解析中…"
-            val before = novelRules.size
-            val error = addNovelRule(json)
-            val added = novelRules.size - before
-            novelImportResult = if (error != null) {
-                error
-            } else {
-                "导入完成：新增 $added 个书源（共 ${novelRules.size} 个）"
-            }
-            return error
-        } finally {
-            novelImporting = false
-        }
-    }
-
-    private fun addRuleInternal(rule: com.zycomic.app.novel.NovelRule): String? {
-        if (rule.name.isBlank()) return "书源缺少 name"
-        if (rule.baseUrls.isEmpty()) return "书源缺少 baseUrls"
-        if (novelRules.any { it.name == rule.name }) return "已存在同名书源：${rule.name}"
-        novelRules = novelRules + rule
-        persistNovelRules()
-        return null
-    }
-
-    fun removeNovelRule(index: Int) {
-        val rule = novelRules.getOrNull(index) ?: return
-        if (rule.builtin) return
-        novelRules = novelRules.filterIndexed { i, _ -> i != index }
-        activeNovelRuleIndex = activeNovelRuleIndex.coerceIn(0, (novelRules.size - 1).coerceAtLeast(0))
-        persistNovelRules()
-    }
-
-    private fun persistNovelRules() {
-        runCatching {
-            store.putState(KEY_NOVEL_RULES, com.zycomic.app.novel.NovelRuleJson.encodeToString(novelRules))
-            store.putState(KEY_NOVEL_SOURCE, activeNovelRuleIndex.toString())
-        }
-    }
 
     /** 按 mangaId 找书名：书架/历史/本地库/下载元信息依次兜底。 */
     fun mangaTitleOf(mangaId: String): String {
@@ -936,773 +1272,78 @@ class AppState(
 
     // ==================== 小说阅读进度 ====================
 
-    var novelProgressMap by mutableStateOf<Map<String, NovelProgress>>(emptyMap())
-        private set
 
-    private fun persistNovelProgress() {
-        runCatching {
-            store.putState(KEY_NOVEL_PROGRESS, com.zycomic.app.novel.NovelRuleJson.encodeToString(novelProgressMap))
-        }
-    }
 
-    private fun saveNovelProgress(index: Int, percent: Int) {
-        val info = novelInfo ?: return
-        val chapter = novelChapters.getOrNull(index) ?: return
-        novelProgressMap = novelProgressMap + (
-            info.url to NovelProgress(
-                chapterIndex = index,
-                chapterUrl = chapter.url,
-                chapterName = chapter.title,
-                percent = percent.coerceIn(0, 100),
-                updatedAt = System.currentTimeMillis(),
-            )
-            )
-        persistNovelProgress()
-    }
 
-    /** 书签/详情页用：返回 (章节下标, 章节内百分比)。 */
-    fun novelSavedProgress(bookUrl: String): Pair<Int, Int>? {
-        novelProgressMap[bookUrl]?.let { return it.chapterIndex to it.percent }
-        // 兼容旧数据：历史表里 chapterId 能对上就用它
-        val saved = runCatching { store.get(bookUrl) }.getOrNull() ?: return null
-        if (!saved.source.equals("novel", ignoreCase = true)) return null
-        val index = novelChapters.indexOfFirst { it.url == saved.lastChapterId }
-        if (index < 0) return null
-        val percent = saved.lastPage.coerceIn(0, 100)
-        // 自愈：把历史表里的进度迁到独立进度表，下次不依赖章节列表反查
-        runCatching {
-            novelProgressMap = novelProgressMap + (
-                bookUrl to NovelProgress(
-                    chapterIndex = index,
-                    chapterUrl = saved.lastChapterId,
-                    chapterName = saved.lastChapterName,
-                    percent = percent,
-                    updatedAt = System.currentTimeMillis(),
-                )
-                )
-            persistNovelProgress()
-        }
-        return index to percent
-    }
 
 
     // ==================== 小说书签 ====================
 
-    var novelBookmarks by mutableStateOf<List<Bookmark>>(emptyList())
-        private set
 
-    fun novelBookmarkFor(bookUrl: String, chapterUrl: String): Bookmark? =
-        novelBookmarks.firstOrNull { it.mangaId == bookUrl && it.chapterId == chapterUrl }
 
-    fun toggleNovelBookmark(reader: Screen.NovelReader): Boolean {
-        val chapter = reader.chapters.getOrNull(reader.index) ?: return false
-        val existing = novelBookmarkFor(reader.info.url, chapter.url)
-        if (existing != null) {
-            novelBookmarks = novelBookmarks.filterNot { it.id == existing.id }
-            persistNovelBookmarks()
-            showNotice("已取消小说书签")
-            return false
-        }
-        val bookmark = Bookmark(
-            id = "novel_${reader.info.url}_${chapter.url}".hashCode().toString() + "_" + reader.index,
-            mangaId = reader.info.url,
-            mangaTitle = reader.info.title,
-            coverUrl = reader.info.cover,
-            chapterId = chapter.url,
-            chapterName = chapter.title,
-            page = reader.index,
-            createdAt = System.currentTimeMillis(),
-        )
-        novelBookmarks = listOf(bookmark) + novelBookmarks
-        persistNovelBookmarks()
-        showNotice("已加小说书签：${chapter.title}")
-        return true
-    }
 
-    fun updateNovelBookmarkNote(id: String, note: String) {
-        novelBookmarks = novelBookmarks.map { if (it.id == id) it.copy(note = note) else it }
-        persistNovelBookmarks()
-    }
 
-    fun removeNovelBookmark(id: String) {
-        novelBookmarks = novelBookmarks.filterNot { it.id == id }
-        persistNovelBookmarks()
-    }
 
-    private fun persistNovelBookmarks() {
-        runCatching {
-            store.putState(KEY_NOVEL_BOOKMARKS, com.zycomic.app.novel.NovelRuleJson.encodeToString(novelBookmarks))
-        }
-    }
 
-    /** 从小说书签跳到对应章节。 */
-    suspend fun openNovelBookmark(bookmark: Bookmark) {
-        val source = sourceForUrl(bookmark.mangaId)
-        val info = com.zycomic.app.novel.NovelInfo(
-            url = bookmark.mangaId,
-            title = bookmark.mangaTitle,
-            cover = bookmark.coverUrl,
-        )
-        novelInfo = info
-        val chapters = runCatching { source.chapters(bookmark.mangaId) }.getOrElse { novelChapters }
-        novelChapters = chapters
-        val index = chapters.indexOfFirst { it.url == bookmark.chapterId }.takeIf { it >= 0 }
-            ?: bookmark.page.coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
-        if (chapters.isEmpty()) {
-            showNotice("目录加载失败，无法跳转")
-            return
-        }
-        openNovelChapter(index)
-    }
 
     // ==================== 小说离线缓存 ====================
 
-    var novelCacheRunning by mutableStateOf(false)
-        private set
-    var novelCacheProgress by mutableStateOf("")
-        private set
-    var novelCacheCanceled by mutableStateOf(false)
-        private set
 
     /** 缓存变化计数：书架卡片据此刷新「已缓存」显示。 */
-    var novelCacheVersion by mutableStateOf(0)
-        private set
 
     /** 因限流暂停后，是否在后台自动续传。 */
-    var novelCacheAutoResume by mutableStateOf(true)
-        private set
 
     /** 上次缓存是否因限流中断（用于后台续传）。 */
-    var novelCacheRateLimited by mutableStateOf(false)
-        private set
 
-    fun switchNovelCacheAutoResume(enabled: Boolean) {
-        novelCacheAutoResume = enabled
-        runCatching { store.putState(KEY_NOVEL_CACHE_AUTO_RESUME, if (enabled) "1" else "0") }
-    }
 
     /** 已缓存的章节下标（目录里标「已缓存」）。 */
-    var novelCachedIndexes by mutableStateOf<Set<Int>>(emptySet())
-        private set
 
-    fun refreshNovelCachedIndexes() {
-        val info = novelInfo ?: return
-        novelCachedIndexes = runCatching {
-            com.zycomic.app.novel.NovelCache.cachedIndexes(info.url.substringBefore('#'))
-        }.getOrDefault(emptySet())
-        novelCacheVersion++
-    }
 
     /** 缓存进度数值（进度条用，避免每次重组都去扫磁盘）。 */
-    var novelCacheDone by mutableStateOf(0)
-        private set
-    var novelCacheFailed by mutableStateOf(0)
-        private set
-    var novelCacheTotal by mutableStateOf(0)
-        private set
 
     /** 缓存整本时同时抓几章（默认 4）。 */
-    var novelCacheConcurrency by mutableStateOf(2)
-        private set
 
-    fun switchNovelCacheConcurrency(value: Int) {
-        novelCacheConcurrency = value.coerceIn(1, 8)
-        runCatching { store.putState(KEY_NOVEL_CACHE_CONCURRENCY, novelCacheConcurrency.toString()) }
-        showNotice("缓存并发：$novelCacheConcurrency 章")
-    }
 
-    /** 当前这本书已缓存多少章。 */
-    fun novelCachedCount(bookUrl: String): Int =
-        com.zycomic.app.novel.NovelCache.cachedCount(bookUrl)
 
-    /** 缓存整本（逐章抓取正文写盘），已缓存的章会跳过。 */
-    suspend fun cacheWholeNovel() {
-        val info = novelInfo ?: return
-        if (novelCacheRunning) return
-        if (com.zycomic.app.novel.TxtNovelSource.isTxtUrl(info.url)) {
-            showNotice("本地 TXT 本来就在磁盘上，不需要缓存")
-            return
-        }
-        if (novelChapters.isEmpty()) {
-            showNotice("目录还没加载好")
-            return
-        }
-        novelCacheRunning = true
-        novelCacheCanceled = false
-        val bookUrl = info.url.substringBefore('#')
-        val chapters = novelChapters.toList()
-        val total = chapters.size
-        val completed = java.util.concurrent.atomic.AtomicInteger(0)
-        val failed = java.util.concurrent.atomic.AtomicInteger(0)
-        val source = novelSource
-        try {
-            // 先写入目录，断网后也能看到章节
-            com.zycomic.app.novel.NovelCache.writeMeta(
-                com.zycomic.app.novel.NovelCacheMeta(
-                    bookUrl = bookUrl,
-                    title = info.title,
-                    author = info.author,
-                    cover = info.cover,
-                    sourceName = source.name,
-                    chapters = chapters.map { com.zycomic.app.novel.CachedChapter(it.title, it.url) },
-                    updatedAt = System.currentTimeMillis(),
-                ),
-            )
-            novelCacheDone = 0
-            novelCacheFailed = 0
-            novelCacheTotal = total
 
-            // 多章并发；空白正文视为被限流，退避重试两次
-            val parallel = novelCacheConcurrency
-            val gate = kotlinx.coroutines.sync.Semaphore(parallel)
-            val failedIndexes = java.util.concurrent.CopyOnWriteArrayList<Int>()
-            // 连续失败太多说明被站点限流了：立刻停，别把整本都白跑一遍
-            val failureStreak = java.util.concurrent.atomic.AtomicInteger(0)
-            val rateLimited = java.util.concurrent.atomic.AtomicBoolean(false)
-            kotlinx.coroutines.coroutineScope {
-                chapters.forEachIndexed { index, chapter ->
-                    launch(kotlinx.coroutines.Dispatchers.IO) {
-                        gate.withPermit {
-                            if (novelCacheCanceled || rateLimited.get()) return@withPermit
-                            if (com.zycomic.app.novel.NovelCache.readChapter(bookUrl, index) != null) {
-                                val doneNow = completed.incrementAndGet()
-                                novelCacheDone = doneNow
-                                return@withPermit
-                            }
-                            novelCacheProgress = "缓存 ${index + 1}/$total：${chapter.title}"
-                            var text = ""
-                            var attempt = 0
-                            while (attempt < 3 && text.isBlank() && !novelCacheCanceled) {
-                                if (attempt > 0) kotlinx.coroutines.delay(400L * attempt)
-                                text = runCatching { source.content(chapter.url) }.getOrDefault("")
-                                attempt++
-                            }
-                            if (text.isBlank() && !novelCacheCanceled) {
-                                // 本源拿不到：试试其他书源的同名章节
-                                val fallback = runCatching { chapterFromOtherSources(index, chapter.title) }.getOrNull()
-                                if (fallback != null) text = fallback.second
-                            }
-                            val written = text.isNotBlank() &&
-                                com.zycomic.app.novel.NovelCache.writeChapter(bookUrl, index, text)
-                            if (written) {
-                                failureStreak.set(0)
-                                val doneNow = completed.incrementAndGet()
-                                novelCacheDone = doneNow
-                            } else {
-                                failedIndexes += index
-                                val badNow = failed.incrementAndGet()
-                                novelCacheFailed = badNow
-                                if (failureStreak.incrementAndGet() >= 12) {
-                                    rateLimited.set(true)
-                                    novelCacheRateLimited = true
-                                    novelCacheProgress = if (novelCacheAutoResume) {
-                                        "站点限流：已暂停，将在后台自动续传"
-                                    } else {
-                                        "站点限流：已暂停，稍后可点「继续缓存」接着下"
-                                    }
-                                }
-                            }
-                            // 轻微间隔，降低被限流概率
-                            kotlinx.coroutines.delay(220)
-                        }
-                    }
-                }
-            }
-            // 第一轮失败的（多为限流空白页）串行补抓，通常能补齐
-            if (failedIndexes.isNotEmpty() && !novelCacheCanceled && !rateLimited.get()) {
-                val retry = failedIndexes.toList()
-                retry.forEachIndexed { order, index ->
-                    if (novelCacheCanceled || rateLimited.get()) return@forEachIndexed
-                    val chapter = chapters.getOrNull(index) ?: return@forEachIndexed
-                    novelCacheProgress = "补抓 ${order + 1}/${retry.size}：${chapter.title}"
-                    kotlinx.coroutines.delay(500)
-                    var text = ""
-                    var attempt = 0
-                    while (attempt < 3 && text.isBlank()) {
-                        if (attempt > 0) kotlinx.coroutines.delay(800L * attempt)
-                        text = runCatching { source.content(chapter.url) }.getOrDefault("")
-                        attempt++
-                    }
-                    if (text.isNotBlank() && com.zycomic.app.novel.NovelCache.writeChapter(bookUrl, index, text)) {
-                        val doneNow = completed.incrementAndGet()
-                        novelCacheDone = doneNow
-                        failed.decrementAndGet()
-                        novelCacheFailed = failed.get()
-                    }
-                }
-            }
 
-            val done = completed.get()
-            val bad = failed.get()
-            novelCacheProgress = when {
-                novelCacheCanceled -> "已取消（完成 $done/$total）"
-                rateLimited.get() -> "站点限流，已暂停：完成 $done/$total。稍后点「继续缓存」接着下"
-                bad > 0 -> "已完成 $done 章，失败 $bad 章（再点一次可补抓）"
-                else -> "已完成 $done 章"
-            }
-            val finished = !novelCacheCanceled && !rateLimited.get() && bad == 0
-            if (finished) {
-                osNotice = "《${info.title}》缓存完成：$done 章"
-            }
-        } finally {
-            novelCacheRunning = false
-            refreshNovelCachedIndexes()
-        }
-    }
 
-    /** 取消整本缓存（已在跑的章节会自然结束）。 */
-    fun cancelNovelCache() {
-        novelCacheCanceled = true
-        novelCacheProgress = "正在停止…"
-    }
 
-    /** 从小说缓存页打开一本已缓存的书。 */
-    fun openCachedNovel(meta: com.zycomic.app.novel.NovelCacheMeta) {
-        val info = com.zycomic.app.novel.NovelInfo(
-            url = meta.bookUrl,
-            title = meta.title,
-            author = meta.author,
-            cover = meta.cover,
-        )
-        novelInfo = info
-        novelChapters = meta.chapters.map { com.zycomic.app.novel.NovelChapter(it.title, it.url) }
-        go(Screen.NovelDetail(info))
-    }
 
-    /** 删除一本书的全部缓存。 */
-    fun deleteCachedNovel(meta: com.zycomic.app.novel.NovelCacheMeta) {
-        com.zycomic.app.novel.NovelCache.clearBook(meta.bookUrl)
-        refreshNovelCachedIndexes()
-        showNotice("已删除《${meta.title}》的缓存")
-    }
 
-    /** 小说缓存页：把一本缓存书导出为 TXT。 */
-    fun exportCachedNovel(meta: com.zycomic.app.novel.NovelCacheMeta) {
-        openCachedNovel(meta)
-        exportNovelTxt(info = novelInfo ?: return)
-    }
-
-    /** 把已缓存的小说章节合并导出为 UTF-8 的 txt 文件。 */
-    fun exportNovelTxt(info: com.zycomic.app.novel.NovelInfo) {
-        val indexes = com.zycomic.app.novel.NovelCache.cachedIndexes(info.url)
-        if (indexes.isEmpty()) {
-            showNotice("这本书还没有缓存章节，先在详情页点「缓存全本」")
-            return
-        }
-        val chapters = novelChapters.ifEmpty {
-            com.zycomic.app.novel.NovelCache.readMeta(info.url)?.chapters?.map {
-                com.zycomic.app.novel.NovelChapter(it.title, it.url)
-            }.orEmpty()
-        }
-        val builder = StringBuilder()
-        builder.append(info.title).append('\n')
-        if (info.author.isNotBlank()) builder.append("作者：").append(info.author).append('\n')
-        builder.append('\n')
-        var exported = 0
-        chapters.forEachIndexed { index, chapter ->
-            if (index !in indexes) return@forEachIndexed
-            val text = com.zycomic.app.novel.NovelCache.readChapter(info.url, index) ?: return@forEachIndexed
-            builder.append(chapter.title).append('\n').append('\n')
-            builder.append(text.trim()).append('\n').append('\n')
-            exported++
-        }
-        if (exported == 0) {
-            showNotice("缓存内容读取失败，已缓存 ${indexes.size} 章但都读不出来")
-            return
-        }
-        val chooser = javax.swing.JFileChooser().apply {
-            dialogTitle = "导出小说为 TXT"
-            selectedFile = java.io.File("${info.title}.txt")
-        }
-        if (chooser.showSaveDialog(null) != javax.swing.JFileChooser.APPROVE_OPTION) return
-        val target = chooser.selectedFile
-        runCatching {
-            target.writeText(builder.toString(), Charsets.UTF_8)
-        }.onSuccess {
-            showNotice("已导出 $exported 章到 ${target.name}")
-        }.onFailure {
-            showNotice("导出失败：${it.message ?: it::class.simpleName}")
-        }
-    }
-    fun clearNovelCache() {
-        val info = novelInfo ?: return
-        com.zycomic.app.novel.NovelCache.clearBook(info.url.substringBefore('#'))
-        novelCacheProgress = "缓存已清除"
-        refreshNovelCachedIndexes()
-    }
-
-    /** 本地文件导入：按扩展名分发到 TXT / EPUB。 */
-    suspend fun importLocalNovel(path: String) {
-        val lower = path.lowercase()
-        when {
-            lower.endsWith(".epub") -> importEpub(path)
-            else -> importTxt(path)
-        }
-    }
-
-    /** 导入本地 EPUB：解析 spine 后直接进详情页。 */
-    suspend fun importEpub(path: String) {
-        val bookUrl = com.zycomic.app.novel.EpubNovelSource.bookUrl(path)
-        val source = com.zycomic.app.novel.EpubNovelSource(path)
-        val info = runCatching { source.detail(bookUrl) }.getOrElse {
-            error = "打不开这个 EPUB：${it.message ?: "文件损坏或不是标准 EPUB"}"
-            return
-        }
-        novelInfo = info
-        novelChapters = runCatching { source.chapters(bookUrl) }.getOrDefault(emptyList())
-        if (novelChapters.isEmpty()) {
-            error = "这个 EPUB 里没解析出章节（可能是纯图片或加密电子书）"
-            return
-        }
-        appMode = AppMode.NOVEL
-        go(Screen.NovelDetail(info))
-        refreshNovelCachedIndexes()
-        showNotice("已导入 EPUB：${info.title}（${novelChapters.size} 章）")
-    }
-
-    /** 导入本地 TXT：解析章节后直接进详情页。 */
-    suspend fun importTxt(path: String) {
-        val bookUrl = com.zycomic.app.novel.TxtNovelSource.bookUrl(path)
-        val source = com.zycomic.app.novel.TxtNovelSource(path)
-        val info = runCatching { source.detail(bookUrl) }.getOrElse {
-            error = "打不开这个 TXT：${it.message ?: "编码或路径有问题"}"
-            return
-        }
-        novelInfo = info
-        novelChapters = runCatching { source.chapters(bookUrl) }.getOrDefault(emptyList())
-        if (novelChapters.isEmpty()) {
-            error = "这个 TXT 里没解析出任何章节"
-            return
-        }
-        appMode = AppMode.NOVEL
-        go(Screen.NovelDetail(info))
-        showNotice("已导入：${info.title}（${novelChapters.size} 章）")
-    }
-
-    var novelResults by mutableStateOf<List<com.zycomic.app.novel.NovelHit>>(emptyList())
-        private set
 
     /** 浏览页（推荐/分类）列表。 */
-    var novelBrowseItems by mutableStateOf<List<com.zycomic.app.novel.NovelHit>>(emptyList())
-        private set
-    var novelBrowseTitle by mutableStateOf("推荐")
     /** 浏览页空态提示（书源不支持浏览等）。 */
-    var novelBrowseHint by mutableStateOf("")
-        private set
-    var novelBrowseUrl by mutableStateOf("")
-        private set
-    var novelBrowseLoading by mutableStateOf(false)
-        private set
 
     /** 当前书源的分类。 */
     val novelCategories: List<com.zycomic.app.novel.NovelCategory>
         get() = (novelSource as? com.zycomic.app.novel.BrowsableNovelSource)?.categories.orEmpty()
 
-    /** 加载推荐 / 分类列表。 */
-    suspend fun loadNovelBrowse(url: String = "", title: String = "推荐") {
-        novelBrowseLoading = true
-        error = null
-        novelBrowseUrl = url
-        novelBrowseTitle = title
-        novelResults = emptyList()
-        try {
-            val source = novelSource as? com.zycomic.app.novel.BrowsableNovelSource
-            if (source == null) {
-                novelBrowseHint = "当前书源没有配置浏览页，用顶部搜索框搜书名"
-            } else {
-                novelBrowseHint = ""
-            }
-            novelBrowseItems = if (source == null) {
-                emptyList()
-            } else {
-                try {
-                    source.browse(url)
-                } catch (cancel: kotlinx.coroutines.CancellationException) {
-                    // 页面离开导致的取消：不要弹「加载失败」
-                    throw cancel
-                } catch (e: Exception) {
-                    error = "加载失败：${e.message ?: e::class.simpleName}"
-                    emptyList()
-                }
-            }
-        } finally {
-            novelBrowseLoading = false
-        }
-    }
-    var novelLoading by mutableStateOf(false)
-        private set
-    var novelInfo by mutableStateOf<com.zycomic.app.novel.NovelInfo?>(null)
-        private set
-    var novelChapters by mutableStateOf<List<com.zycomic.app.novel.NovelChapter>>(emptyList())
-        private set
-    var novelContent by mutableStateOf("")
-        private set
-    var novelContentLoading by mutableStateOf(false)
-        private set
-    var novelChapterIndex by mutableStateOf(0)
-        private set
 
     /** 小说阅读字号（sp）。 */
-    var novelFontSize by mutableStateOf(18)
-        private set
 
     /** 行高倍数。 */
-    var novelLineHeight by mutableStateOf(1.8f)
-        private set
 
     /** 左右页边距（dp）。 */
-    var novelMargin by mutableStateOf(48)
-        private set
 
     /** 背景主题。 */
-    var novelTheme by mutableStateOf(NovelTheme.PAPER)
-        private set
 
     /** 是否用宋体（否则黑体）。 */
-    var novelSerif by mutableStateOf(true)
-        private set
 
     /** 打开同名章节时要恢复的滚动比例（0f..1f）。 */
-    var novelResumeFraction by mutableStateOf(0f)
-        private set
-
-    fun switchNovelLineHeight(value: Float) {
-        novelLineHeight = value.coerceIn(1.2f, 2.6f)
-        runCatching { store.putState(KEY_NOVEL_LINE_HEIGHT, novelLineHeight.toString()) }
-    }
-
-    fun switchNovelMargin(value: Int) {
-        novelMargin = value.coerceIn(8, 80)
-        runCatching { store.putState(KEY_NOVEL_MARGIN, novelMargin.toString()) }
-    }
-
-    fun switchNovelTheme(theme: NovelTheme) {
-        novelTheme = theme
-        runCatching { store.putState(KEY_NOVEL_THEME, theme.name.lowercase()) }
-    }
-
-    fun switchNovelSerif(serif: Boolean) {
-        novelSerif = serif
-        runCatching { store.putState(KEY_NOVEL_SERIF, if (serif) "1" else "0") }
-    }
-
-    /** 保存当前章节内的阅读比例（0f..1f）。 */
-    fun saveNovelFraction(fraction: Float) {
-        val info = novelInfo ?: return
-        val chapter = novelChapters.getOrNull(novelChapterIndex) ?: return
-        val percent = (fraction.coerceIn(0f, 1f) * 100).toInt()
-        runCatching { saveNovelProgress(novelChapterIndex, percent) }
-        runCatching {
-            store.recordProgress(
-                mangaId = info.url,
-                title = info.title,
-                coverUrl = info.cover,
-                chapterId = chapter.url,
-                chapterName = chapter.title,
-                page = percent,
-                total = 100,
-                source = "novel",
-            )
-        }
-    }
-
-    fun switchNovelFontSize(delta: Int) {
-        novelFontSize = (novelFontSize + delta).coerceIn(12, 32)
-        runCatching { store.putState(KEY_NOVEL_FONT, novelFontSize.toString()) }
-    }
-
-    /** 小说加入/移出书架（复用同一张表，source = novel）。 */
-    fun toggleShelfNovel(info: com.zycomic.app.novel.NovelInfo) {
-        if (isOnShelf(info.url)) {
-            removeFromShelf(info.url)
-            return
-        }
-        val ruleName = novelRules.getOrNull(activeNovelRuleIndex)?.name.orEmpty()
-        store.addToShelf(
-            com.zycomic.app.storage.ShelfItem(
-                mangaId = info.url,
-                title = info.title,
-                coverUrl = info.cover,
-                author = info.author,
-                source = if (ruleName.isBlank()) "novel" else "novel|$ruleName",
-            ),
-        )
-        refreshLibrary()
-        showNotice("已加入书架：${info.title}")
-    }
-
-    /** 搜索小说。 */
-    suspend fun searchNovels(keyword: String) {
-        val query = keyword.trim()
-        if (query.isEmpty()) return
-        recordSearchHistory(query)
-        searchBoxText = query
-        novelLoading = true
-        error = null
-        novelResults = emptyList()
-        try {
-            var hits = runCatching { novelSource.search(query) }.getOrDefault(emptyList())
-            var usedRule = novelRules.getOrNull(activeNovelRuleIndex)?.name.orEmpty()
-            if (hits.isEmpty()) {
-                // 当前源搜不到就自动换其他源再试（很多源会限流或改版）
-                for (index in novelRules.indices) {
-                    if (index == activeNovelRuleIndex) continue
-                    val candidate = runCatching {
-                        com.zycomic.app.novel.RuleNovelSource(novelRules[index]).search(query)
-                    }.getOrDefault(emptyList())
-                    if (candidate.isNotEmpty()) {
-                        hits = candidate
-                        usedRule = novelRules[index].name
-                        activeNovelRuleIndex = index
-                        runCatching { store.putState(KEY_NOVEL_SOURCE, index.toString()) }
-                        showNotice("当前书源没结果，已自动切到「$usedRule」")
-                        break
-                    }
-                }
-            }
-            novelResults = hits
-            if (novelResults.isEmpty()) error = "所有书源都没搜到「$query」，可以到设置里导入更多书源"
-            if (screen !is Screen.NovelBrowse) go(Screen.NovelBrowse)
-        } finally {
-            novelLoading = false
-        }
-    }
-
-    /** 打开小说详情（拉简介 + 目录）。 */
-    suspend fun openNovel(hit: com.zycomic.app.novel.NovelHit) {
-        novelLoading = true
-        error = null
-        try {
-            val info = runCatching { sourceForUrl(hit.url).detail(hit.url) }.getOrNull()
-            if (info == null) {
-                error = "小说详情加载失败：${hit.title}"
-                return
-            }
-            val merged = info.copy(
-                title = info.title.ifBlank { hit.title },
-                author = info.author.ifBlank { hit.author },
-                url = hit.url,
-            )
-            novelInfo = merged
-            novelChapters = runCatching { novelSource.chapters(hit.url) }.getOrDefault(emptyList())
-            if (novelChapters.isEmpty()) error = "没有解析到目录：页面结构可能变了"
-            go(Screen.NovelDetail(merged))
-        } finally {
-            novelLoading = false
-        }
-    }
-
-    /**
-     * 跨源兜底：当前书源这一章正文空白（常见于限流）时，
-     * 去其他在线书源搜同名书，找同名章节拿正文。
-     */
-    private suspend fun chapterFromOtherSources(index: Int, chapterTitle: String): Pair<String, String>? {
-        val title = novelInfo?.title?.trim().orEmpty()
-        if (title.isBlank()) return null
-        val normalizedTarget = normalizeChapterTitle(chapterTitle)
-        novelRules.forEachIndexed { ruleIndex, rule ->
-            if (ruleIndex == activeNovelRuleIndex) return@forEachIndexed
-            if (rule.baseUrls.isEmpty()) return@forEachIndexed
-            if (rule.name == novelSource.name) return@forEachIndexed
-            val source = com.zycomic.app.novel.RuleNovelSource(rule)
-            val hits = runCatching { source.search(title) }.getOrDefault(emptyList())
-            val hit = hits.firstOrNull { sameTitle(it.title, title) } ?: return@forEachIndexed
-            val chapters = runCatching { source.chapters(hit.url) }.getOrDefault(emptyList())
-            if (chapters.isEmpty()) return@forEachIndexed
-            val candidate = chapters.getOrNull(index)?.takeIf { sameTitle(normalizeChapterTitle(it.title), normalizedTarget) }
-                ?: chapters.firstOrNull { sameTitle(normalizeChapterTitle(it.title), normalizedTarget) }
-                ?: return@forEachIndexed
-            val text = runCatching { source.content(candidate.url) }.getOrDefault("")
-            if (text.isNotBlank()) return rule.name to text
-        }
-        return null
-    }
-
-    private fun normalizeChapterTitle(raw: String): String =
-        raw.replace(Regex("[\\s\\u3000:：,，.。!！?？·\\-—()（）\\[\\]【】]"), "").lowercase()
-
-    private fun sameTitle(a: String, b: String): Boolean {
-        if (a.isBlank() || b.isBlank()) return false
-        return a == b || a.contains(b) || b.contains(a)
-    }
 
 
-    /** 打开某一章（拉正文并进入阅读器）。 */
-    suspend fun openNovelChapter(index: Int) {
-        val info = novelInfo ?: return
-        val chapter = novelChapters.getOrNull(index) ?: return
-        novelContentLoading = true
-        error = null
-        try {
-            var text = runCatching { sourceForUrl(info.url).content(chapter.url) }.getOrDefault("")
-            if (text.isBlank()) {
-                // 本源限流/失败：试试其他书源的同名章节
-                val fallback = runCatching { chapterFromOtherSources(index, chapter.title) }.getOrNull()
-                if (fallback != null) {
-                    text = fallback.second
-                    showNotice("本章正文来自「${fallback.first}」")
-                }
-            }
-            if (text.isBlank()) {
-                error = "正文是空的：站点可能限流，稍后再试或换个书源"
-                return
-            }
-            novelChapterIndex = index
-            novelContent = text
-            // 同一章再次打开时，恢复上次的滚动比例（page 存的是章节内百分比）
-            val saved = runCatching { store.get(info.url) }.getOrNull()
-            novelResumeFraction = if (saved != null && saved.lastChapterId == chapter.url) {
-                (saved.lastPage / 100f).coerceIn(0f, 1f)
-            } else {
-                0f
-            }
-            saveNovelProgress(index, (novelResumeFraction * 100f).toInt())
-            // 阅读器内换章不入返回栈：否则返回键会一章节一章节往回退
-            if (screen is Screen.NovelReader) {
-                this.screen = Screen.NovelReader(info, novelChapters, index)
-            } else {
-                go(Screen.NovelReader(info, novelChapters, index))
-            }
-            // 记进度：复用书架/历史表，source = novel
-            runCatching {
-                store.recordProgress(
-                    mangaId = info.url,
-                    title = info.title,
-                    coverUrl = info.cover,
-                    chapterId = chapter.url,
-                    chapterName = chapter.title,
-                    // 章节内百分比（0..100），不是章节序号
-                    page = (novelResumeFraction * 100f).toInt().coerceIn(0, 100),
-                    total = 100,
-                    source = "novel|${novelSource.name}".takeIf { novelSource.name.isNotBlank() } ?: "novel",
-                )
-            }
-            refreshLibrary()
-        } finally {
-            novelContentLoading = false
-        }
-    }
+
+
+
+
+
+
+
+
 
     /** 阅读器里上一章/下一章。 */
-    /** 目录显示顺序（按章节号升序，含中文数字）；元素保留原始下标，缓存/进度仍按原下标。 */
-    fun novelOrderedIndexes(): List<Int> =
-        novelChapters.indices.sortedWith(
-            compareBy({ ChapterNumber.sortKey(novelChapters[it].title) }, { novelChapters[it].title }),
-        )
 
-    /** 按目录顺序切上一章/下一章（有些书源的原始顺序是乱的）。 */
-    suspend fun novelStep(delta: Int) {
-        val order = novelOrderedIndexes()
-        val currentUrl = novelChapters.getOrNull(novelChapterIndex)?.url.orEmpty()
-        val pos = order.indexOfFirst { novelChapters[it].url == currentUrl }
-        val nextPos = if (pos >= 0) pos + delta else delta
-        val target = order.getOrNull(nextPos)
-        if (target == null) {
-            showNotice(if (delta > 0) "已经是最后一章" else "已经是第一章")
-            return
-        }
-        openNovelChapter(target)
-    }
 
     /** 当前章节可用的备用图源（图片 404/超时时换域名重试）。 */
     var readerImageHosts by mutableStateOf<List<String>>(emptyList())
@@ -1831,46 +1472,11 @@ class AppState(
     /** 书名显示位置。 */
     var titlePlace by mutableStateOf(GridTitlePlace.BELOW)
 
-    /** 启动测速结果：每个源当前缓存的最佳线路。 */
-    var planManwa by mutableStateOf("")
-        private set
-    var planJm by mutableStateOf("")
-        private set
-    var planPicacg by mutableStateOf("")
-        private set
-
-    /** 测速选出的图源域名（和线路分开：线路管 API，图源管图片）。 */
-    var planManwaImage by mutableStateOf("")
-        private set
-    var planJmImage by mutableStateOf("")
-        private set
-    var planPicacgImage by mutableStateOf("")
-        private set
-
-    /** 线路池拆分计数（和手机端展示一致：API 线路 / 备用域名 / 内置兜底）。 */
-    var manwaApiCount by mutableStateOf(0)
-        private set
-    var manwaBackupCount by mutableStateOf(0)
-        private set
-    var jmApiCount by mutableStateOf(0)
-        private set
-    var jmBackupCount by mutableStateOf(0)
-        private set
-
-    /** 图源候选列表（设置页展示/点选用）。 */
-    var manwaImageCandidates by mutableStateOf<List<String>>(emptyList())
-        private set
-    var jmImageCandidates by mutableStateOf<List<String>>(emptyList())
-        private set
-
-    /** 哔咔图源候选（内置常量池）。 */
-    val picacgImageCandidates: List<String> get() = PICACG_IMAGE_CANDIDATES
-
     /** 手动指定图源：漫蛙。 */
     fun selectManwaImage(host: String) {
         val value = host.trim()
         if (value.isEmpty()) return
-        planManwaImage = value
+        link.planManwaImage = value
         manwaImageHost = value
         runCatching { store.putState(KEY_PLAN_MANWA_IMAGE, value) }
         showNotice("漫蛙图源已切换：$value")
@@ -1880,7 +1486,7 @@ class AppState(
     fun selectJmImage(host: String) {
         val value = host.trim()
         if (value.isEmpty()) return
-        planJmImage = value
+        link.planJmImage = value
         jmImageHost = value
         runCatching { store.putState(KEY_PLAN_JM_IMAGE, value) }
         showNotice("JM 图源已切换：$value")
@@ -1890,75 +1496,11 @@ class AppState(
     fun selectPicacgImage(host: String) {
         val value = host.trim()
         if (value.isEmpty()) return
-        planPicacgImage = value
-        picacgImageHost = value
+        link.planPicacgImage = value
+        link.picacgImageHost = value
         runCatching { store.putState(KEY_PLAN_PICACG_IMAGE, value) }
         showNotice("哔咔图源已切换：$value")
     }
-
-    /** 线路历史耗时（line -> 最近一次毫秒），下次测速优先测历史快的。 */
-    private val probeHistory = mutableMapOf<String, Long>()
-
-    /** 有多少条线路有历史记录（界面显示用）。 */
-    var probeHistoryCount by mutableStateOf(0)
-        private set
-
-    /** 取某条线路的历史耗时；没有返回 null。 */
-    fun probeHistoryOf(line: String): Long? = probeHistory[line.trim()]
-
-    /** 按历史耗时排序：历史快的排前面，没测过的排最后。 */
-    fun orderedByHistory(pool: List<String>): List<String> =
-        pool.sortedBy { probeHistory[it.trim()] ?: Long.MAX_VALUE }
-
-    /** 记录一条线路的耗时。 */
-    fun recordProbeHistory(line: String, millis: Long) {
-        if (millis <= 0 || millis >= Long.MAX_VALUE) return
-        val key = line.trim()
-        if (key.isEmpty()) return
-        probeHistory[key] = millis
-        probeHistoryCount = probeHistory.size
-        runCatching {
-            store.putState(KEY_PROBE_HISTORY, probeHistory.entries.joinToString("\n") { "${it.key}=${it.value}" })
-        }
-    }
-
-    /** 清空测速历史。 */
-    fun clearProbeHistory() {
-        probeHistory.clear()
-        probeHistoryCount = 0
-        runCatching { store.putState(KEY_PROBE_HISTORY, "") }
-        showNotice("测速历史已清空")
-    }
-
-    private fun loadProbeHistory() {
-        runCatching { store.getState(KEY_PROBE_HISTORY) }.getOrNull()?.let { raw ->
-            raw.split("\n").forEach { row ->
-                val idx = row.lastIndexOf('=')
-                if (idx > 0) {
-                    val line = row.substring(0, idx).trim()
-                    val ms = row.substring(idx + 1).trim().toLongOrNull()
-                    if (line.isNotEmpty() && ms != null) probeHistory[line] = ms
-                }
-            }
-        }
-        probeHistoryCount = probeHistory.size
-    }
-
-    /** 当前实际使用的哔咔图源域名。 */
-    var picacgImageHost by mutableStateOf(PICACG_IMAGE_HOST)
-        private set
-
-    /** 启动测速界面用的进度列表；空表示还没开始。 */
-    var routeSteps by mutableStateOf<List<RouteStep>>(emptyList())
-        private set
-
-    /** 测速是否已经完成（完成后才进入主界面）。 */
-    var routesReady by mutableStateOf(false)
-        private set
-
-    /** 测速中标记，避免重复触发。 */
-    var preparingRoutes by mutableStateOf(false)
-        private set
 
     /** 书名是否完整显示（否则最多两行 + 省略号）。 */
     var titleFull by mutableStateOf(false)
@@ -1982,12 +1524,10 @@ class AppState(
         private set
 
     /** 小说搜索历史，和漫画完全分开。 */
-    var novelSearchHistory by mutableStateOf<List<String>>(emptyList())
-        private set
 
     /** 当前模式对应的搜索历史（顶栏搜索框用）。 */
     val searchHistory: List<String>
-        get() = if (appMode == AppMode.NOVEL) novelSearchHistory else comicSearchHistory
+        get() = if (appMode == AppMode.NOVEL) novel.searchHistory else comicSearchHistory
 
     /** 全局代理地址（空串表示直连）。 */
     var proxyUrl by mutableStateOf("")
@@ -2007,6 +1547,10 @@ class AppState(
     var installedExtensionKeys by mutableStateOf<Set<String>>(emptySet())
         private set
 
+    /** 已安装扩展的本地版本号（包名关键词 → 版本），按版本号比较决定按钮写「更新」还是「重装」。 */
+    var installedExtensionVersions by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+
     /** 同时下载的章节数（1..8）。 */
     var downloadConcurrency by mutableStateOf(2)
         private set
@@ -2014,9 +1558,6 @@ class AppState(
     fun switchDownloadConcurrency(value: Int) {
         downloadConcurrency = value.coerceIn(1, 8)
         downloads.setConcurrency(downloadConcurrency)
-        novelCacheConcurrency = runCatching { store.getState(KEY_NOVEL_CACHE_CONCURRENCY)?.toIntOrNull() }
-            .getOrNull()?.coerceIn(1, 8) ?: 2
-        novelCacheAutoResume = runCatching { store.getState(KEY_NOVEL_CACHE_AUTO_RESUME) }.getOrNull() != "0"
         runCatching { store.putState(KEY_DOWNLOAD_CONCURRENCY, downloadConcurrency.toString()) }
         showNotice("下载并发：$downloadConcurrency 章")
     }
@@ -2042,6 +1583,23 @@ class AppState(
     }
 
     /**
+     * Ctrl+R：刷新当前页内容。
+     *
+     * 浏览页重新加载、搜索页重跑关键词、小说浏览页重新拉列表；阅读器/详情页不打断阅读。
+     */
+    fun requestRefresh() {
+        val current = screen
+        backgroundScope.launch {
+            when (current) {
+                Screen.Browse -> refreshBrowse()
+                Screen.Search -> if (lastKeyword.isNotBlank()) search(lastKeyword) else refreshBrowse()
+                Screen.NovelBrowse -> novel.loadNovelBrowse(novel.browseUrl, novel.browseTitle)
+                else -> Unit
+            }
+        }
+    }
+
+    /**
      * 历史版本共用一份搜索历史，导致小说搜索词混进漫画列表。
      * 这里做一次性迁移：能匹配到小说书架/小说书签标题的条目挪到小说历史。
      */
@@ -2052,7 +1610,7 @@ class AppState(
             val novelTitles = buildList {
                 store.shelf().filter { it.source.equals("novel", ignoreCase = true) }
                     .forEach { add(it.title) }
-                novelBookmarks.forEach { add(it.mangaTitle) }
+                novel.bookmarks.forEach { add(it.mangaTitle) }
             }.filter { it.isNotBlank() }.distinct()
             if (novelTitles.isEmpty()) {
                 store.putState(KEY_SEARCH_HISTORY_MIGRATED, "1")
@@ -2063,9 +1621,9 @@ class AppState(
             }
             if (moved.isNotEmpty()) {
                 comicSearchHistory = comicSearchHistory - moved.toSet()
-                novelSearchHistory = (moved + novelSearchHistory).distinct().take(SEARCH_HISTORY_LIMIT)
+                novel.searchHistory = (moved + novel.searchHistory).distinct().take(SEARCH_HISTORY_LIMIT)
                 store.putState(KEY_SEARCH_HISTORY, comicSearchHistory.joinToString("\n"))
-                store.putState(KEY_SEARCH_HISTORY_NOVEL, novelSearchHistory.joinToString("\n"))
+                store.putState(KEY_SEARCH_HISTORY_NOVEL, novel.searchHistory.joinToString("\n"))
             }
             store.putState(KEY_SEARCH_HISTORY_MIGRATED, "1")
         }
@@ -2073,7 +1631,7 @@ class AppState(
 
     private fun loadSearchHistory() {
         comicSearchHistory = readHistory(KEY_SEARCH_HISTORY)
-        novelSearchHistory = readHistory(KEY_SEARCH_HISTORY_NOVEL)
+        novel.searchHistory = readHistory(KEY_SEARCH_HISTORY_NOVEL)
     }
 
     private fun readHistory(key: String): List<String> = runCatching { store.getState(key) }.getOrNull()
@@ -2093,7 +1651,7 @@ class AppState(
         val current = searchHistory
         val next = pushSearchHistory(current, keyword, SEARCH_HISTORY_LIMIT)
         if (next == current) return
-        if (appMode == AppMode.NOVEL) novelSearchHistory = next else comicSearchHistory = next
+        if (appMode == AppMode.NOVEL) novel.searchHistory = next else comicSearchHistory = next
         persistSearchHistory(next)
     }
 
@@ -2101,13 +1659,13 @@ class AppState(
         val current = searchHistory
         val next = current - keyword
         if (next == current) return
-        if (appMode == AppMode.NOVEL) novelSearchHistory = next else comicSearchHistory = next
+        if (appMode == AppMode.NOVEL) novel.searchHistory = next else comicSearchHistory = next
         persistSearchHistory(next)
     }
 
     fun clearSearchHistory() {
         if (searchHistory.isEmpty()) return
-        if (appMode == AppMode.NOVEL) novelSearchHistory = emptyList() else comicSearchHistory = emptyList()
+        if (appMode == AppMode.NOVEL) novel.searchHistory = emptyList() else comicSearchHistory = emptyList()
         persistSearchHistory(emptyList())
     }
     /** 阅读统计。 */
@@ -2126,6 +1684,31 @@ class AppState(
     var stats by mutableStateOf(StorageStats())
         private set
 
+    /**
+     * 书架里「隐藏」的漫画 id（隐身显示）。
+     *
+     * 隐藏的书仍在书架原位，但封面不下载、书名与进度都显示成占位；
+     * 要看到真名必须输入隐藏口令（重启后重新上锁）。
+     */
+    var hiddenShelfIds by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    /** 本次会话是否已解锁隐藏（重启后回到锁定）。 */
+    var shelfHideUnlocked by mutableStateOf(false)
+        private set
+
+    /** 是否已设置隐藏口令（口令用本机密钥加密后落库）。 */
+    var hasShelfHidePassword by mutableStateOf(false)
+        private set
+
+    /** 待隐藏的漫画 id：还没设口令时挂起，等弹「设置隐藏口令」框（设好后自动隐藏）。 */
+    var pendingHideIds by mutableStateOf<List<String>?>(null)
+        private set
+
+    /** 是否要弹「输入隐藏口令」框（任何页面点到被隐藏的书都会走这里）。 */
+    var shelfHideUnlockPrompt by mutableStateOf(false)
+        private set
+
     /** 阅读模式，持久化在 app_state.reader_mode。 */
     var readerMode by mutableStateOf(ReaderMode.WEBTOON)
         private set
@@ -2134,7 +1717,10 @@ class AppState(
         private set
 
     init {
+        link.attach(store, clock, ::showNotice)
+        restoreManwaAccount()
         refreshLibrary()
+        maybeAutoSignIn()
         shelfSort = when (runCatching { store.getState(KEY_SHELF_SORT) }.getOrNull()) {
             "last_read" -> ShelfSort.LAST_READ
             "title" -> ShelfSort.TITLE
@@ -2145,6 +1731,12 @@ class AppState(
         } else {
             ShelfDisplay.LIST
         }
+        hiddenShelfIds = runCatching {
+            store.getState(KEY_SHELF_HIDDEN)?.let { raw ->
+                com.zycomic.app.novel.NovelRuleJson.decodeFromString<Set<String>>(raw)
+            }
+        }.getOrNull().orEmpty()
+        hasShelfHidePassword = storedShelfHidePassword() != null
         localRoot = runCatching { store.getState(KEY_LOCAL_ROOT) }.getOrNull().orEmpty()
         activePluginId = runCatching { store.getState(KEY_ACTIVE_PLUGIN) }.getOrNull().orEmpty()
         runCatching { applyPendingExtensions() }
@@ -2154,20 +1746,15 @@ class AppState(
         gridColumns = runCatching { store.getState(KEY_GRID_COLUMNS)?.toIntOrNull() }.getOrNull()
             ?.coerceIn(0, 12) ?: 0
         viewMode = if (runCatching { store.getState(KEY_VIEW_MODE) }.getOrNull() == "list") ViewMode.LIST else ViewMode.GRID
-        planManwa = runCatching { store.getState(KEY_PLAN_MANWA) }.getOrNull().orEmpty()
-        planJm = runCatching { store.getState(KEY_PLAN_JM) }.getOrNull().orEmpty()
-        planPicacg = runCatching { store.getState(KEY_PLAN_PICACG) }.getOrNull().orEmpty()
-        planManwaImage = runCatching { store.getState(KEY_PLAN_MANWA_IMAGE) }.getOrNull().orEmpty()
-        loadProbeHistory()
-        novelRules = mergePresetRules(
-            runCatching {
-                store.getState(KEY_NOVEL_RULES)?.let { raw ->
-                    com.zycomic.app.novel.NovelRuleJson.decodeFromString<List<com.zycomic.app.novel.NovelRule>>(raw)
-                }
-            }.getOrNull().orEmpty(),
-        )
-        activeNovelRuleIndex = runCatching { store.getState(KEY_NOVEL_SOURCE)?.toIntOrNull() }.getOrNull()
-            ?.coerceIn(0, (novelRules.size - 1).coerceAtLeast(0)) ?: 0
+        link.planManwa = runCatching { store.getState(KEY_PLAN_MANWA) }.getOrNull().orEmpty()
+        link.planJm = runCatching { store.getState(KEY_PLAN_JM) }.getOrNull().orEmpty()
+        link.planPicacg = runCatching { store.getState(KEY_PLAN_PICACG) }.getOrNull().orEmpty()
+        link.planManwaImage = runCatching { store.getState(KEY_PLAN_MANWA_IMAGE) }.getOrNull().orEmpty()
+        link.loadProbeHistory(store)
+        novel.loadFrom(store)
+        novel.rules = mergePresetRules(novel.rules)
+        novel.activeRuleIndex = novel.activeRuleIndex
+            .coerceIn(0, (novel.rules.size - 1).coerceAtLeast(0))
         windowPreset = runCatching { store.getState(KEY_WINDOW_PRESET) }.getOrNull().orEmpty().ifBlank { "custom" }
         extensionLanguagePrefs = runCatching {
             store.getState(KEY_EXTENSION_LANGS).orEmpty()
@@ -2184,11 +1771,6 @@ class AppState(
                 com.zycomic.app.novel.NovelRuleJson.decodeFromString<Map<String, String>>(raw)
             }
         }.getOrNull().orEmpty()
-        novelProgressMap = runCatching {
-            store.getState(KEY_NOVEL_PROGRESS)?.let { raw ->
-                com.zycomic.app.novel.NovelRuleJson.decodeFromString<Map<String, NovelProgress>>(raw)
-            }
-        }.getOrNull().orEmpty()
         chapterReadMap = runCatching {
             store.getState(KEY_CHAPTER_READ)?.let { raw ->
                 com.zycomic.app.novel.NovelRuleJson.decodeFromString<Map<String, Set<String>>>(raw)
@@ -2202,25 +1784,40 @@ class AppState(
         downloadConcurrency = runCatching { store.getState(KEY_DOWNLOAD_CONCURRENCY)?.toIntOrNull() }
             .getOrNull()?.coerceIn(1, 8) ?: 2
         downloads.setConcurrency(downloadConcurrency)
-        novelCacheConcurrency = runCatching { store.getState(KEY_NOVEL_CACHE_CONCURRENCY)?.toIntOrNull() }
+        novel.cacheConcurrency = runCatching { store.getState(KEY_NOVEL_CACHE_CONCURRENCY)?.toIntOrNull() }
             .getOrNull()?.coerceIn(1, 8) ?: 2
-        novelCacheAutoResume = runCatching { store.getState(KEY_NOVEL_CACHE_AUTO_RESUME) }.getOrNull() != "0"
-        novelBookmarks = runCatching {
-            store.getState(KEY_NOVEL_BOOKMARKS)?.let { raw ->
-                com.zycomic.app.novel.NovelRuleJson.decodeFromString<List<Bookmark>>(raw)
-            }
-        }.getOrNull().orEmpty()
-        novelFontSize = runCatching { store.getState(KEY_NOVEL_FONT)?.toIntOrNull() }.getOrNull()?.coerceIn(12, 32) ?: 18
+        novel.cacheAutoResume = runCatching { store.getState(KEY_NOVEL_CACHE_AUTO_RESUME) }.getOrNull() != "0"
         readerBrightness = runCatching { store.getState(KEY_READER_BRIGHTNESS)?.toIntOrNull() }.getOrNull()?.coerceIn(20, 100) ?: 100
         readerCropBorders = runCatching { store.getState(KEY_READER_CROP) }.getOrNull() == "1"
-        novelLineHeight = runCatching { store.getState(KEY_NOVEL_LINE_HEIGHT)?.toFloatOrNull() }.getOrNull()?.coerceIn(1.2f, 2.6f) ?: 1.8f
-        novelMargin = runCatching { store.getState(KEY_NOVEL_MARGIN)?.toIntOrNull() }.getOrNull()?.coerceIn(8, 80) ?: 48
-        novelTheme = when (runCatching { store.getState(KEY_NOVEL_THEME) }.getOrNull()) {
-            "sepia" -> NovelTheme.SEPIA
-            "dark" -> NovelTheme.DARK
-            else -> NovelTheme.PAPER
-        }
-        novelSerif = (runCatching { store.getState(KEY_NOVEL_SERIF) }.getOrNull() ?: "1") == "1"
+        readerPreloadChapter = runCatching { store.getState(KEY_READER_PRELOAD) }.getOrNull() != "0"
+        readerPreloadNextChapter = runCatching { store.getState(KEY_READER_PRELOAD_NEXT) }.getOrNull() != "0"
+        readerPrefetchConcurrency = runCatching { store.getState(KEY_READER_PRELOAD_CONCURRENCY)?.toIntOrNull() }
+            .getOrNull()?.coerceIn(READER_PREFETCH_CONCURRENCY_MIN, READER_PREFETCH_CONCURRENCY_MAX)
+            ?: READER_PREFETCH_CONCURRENCY_DEFAULT
+        // 数字越界按夹取处理，非数字/读取失败回退默认档
+        readerAutoScrollSpeed = runCatching { store.getState(KEY_READER_AUTO_SCROLL_SPEED)?.toIntOrNull() }
+            .getOrNull()?.let { clampAutoScrollSpeed(it) }
+            ?: AUTO_SCROLL_SPEED_DEFAULT
+        nextChapterPrefetchPages = runCatching { store.getState(KEY_READER_PRELOAD_PAGES)?.toIntOrNull() }
+            .getOrNull()?.coerceIn(NEXT_PREFETCH_PAGES_MIN, NEXT_PREFETCH_PAGES_MAX)
+            ?: NEXT_PREFETCH_PAGES_DEFAULT
+        readerZoom = runCatching { store.getState(KEY_READER_ZOOM)?.toFloatOrNull() }.getOrNull()
+            ?.takeIf { !it.isNaN() }
+            ?.coerceIn(READER_ZOOM_MIN, READER_ZOOM_MAX)
+            ?: READER_ZOOM_DEFAULT
+        readerFilter = runCatching {
+            ReaderFilter.valueOf(store.getState(KEY_READER_FILTER).orEmpty())
+        }.getOrDefault(ReaderFilter.NORMAL)
+        readerPageAnimation = runCatching { store.getState(KEY_READER_PAGE_ANIMATION) }.getOrNull() != "0"
+        readerTapLeft = runCatching { store.getState(KEY_READER_TAP_LEFT) }.getOrNull()
+            ?.let { raw -> runCatching { TapZoneAction.valueOf(raw) }.getOrNull() }
+            ?: TapZoneAction.PREV
+        readerTapCenter = runCatching { store.getState(KEY_READER_TAP_CENTER) }.getOrNull()
+            ?.let { raw -> runCatching { TapZoneAction.valueOf(raw) }.getOrNull() }
+            ?: TapZoneAction.NONE
+        readerTapRight = runCatching { store.getState(KEY_READER_TAP_RIGHT) }.getOrNull()
+            ?.let { raw -> runCatching { TapZoneAction.valueOf(raw) }.getOrNull() }
+            ?: TapZoneAction.NEXT
         autoUpdateHours = runCatching { store.getState(KEY_AUTO_UPDATE_HOURS)?.toIntOrNull() }.getOrNull() ?: 0
         lastUpdateCheckAt = runCatching { store.getState(KEY_LAST_UPDATE_CHECK)?.toLongOrNull() }.getOrNull() ?: 0L
         // 图片磁盘缓存：启动时清理过期/超量文件
@@ -2229,8 +1826,8 @@ class AppState(
         backgroundScope.launch {
             while (true) {
                 kotlinx.coroutines.delay(5 * 60 * 1000L)
-                if (novelCacheAutoResume && novelCacheRateLimited && !novelCacheRunning && novelInfo != null) {
-                    runCatching { cacheWholeNovel() }
+                if (novel.cacheAutoResume && novel.cacheRateLimited && !novel.cacheRunning && novel.info != null) {
+                    runCatching { novel.cacheWholeNovel() }
                 }
             }
         }
@@ -2247,8 +1844,14 @@ class AppState(
                 }
             }
         }
-        planJmImage = runCatching { store.getState(KEY_PLAN_JM_IMAGE) }.getOrNull().orEmpty()
-        planPicacgImage = runCatching { store.getState(KEY_PLAN_PICACG_IMAGE) }.getOrNull().orEmpty()
+        link.planJmImage = runCatching { store.getState(KEY_PLAN_JM_IMAGE) }.getOrNull().orEmpty()
+        // 哔咔图源优先用配置里的 sources3；没有配置才用内置默认域名
+        link.planPicacgImage = runCatching { store.getState(KEY_PLAN_PICACG_IMAGE) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: PICACG_IMAGE_HOST
+        link.picacgImageHost = link.planPicacgImage
+        maybeRefreshConfigInBackground()
         titlePlace = when (runCatching { store.getState(KEY_TITLE_PLACE) }.getOrNull()) {
             "overlay" -> GridTitlePlace.OVERLAY
             "hidden" -> GridTitlePlace.HIDDEN
@@ -2265,7 +1868,7 @@ class AppState(
         } else {
             ThemeMode.DARK
         }
-        picacgToken = runCatching { store.getState(KEY_PICACG_TOKEN) }.getOrNull()?.takeIf { it.isNotBlank() }
+        picacgToken = storedPicacgToken()
         picacgEmail = runCatching { store.getState(KEY_PICACG_EMAIL) }.getOrNull().orEmpty()
         loadSearchHistory()
         migrateMixedSearchHistory()
@@ -2274,12 +1877,24 @@ class AppState(
         runCatching { com.zycomic.app.apk.PluginProxyBridge.set(proxyUrl) }
         rememberPicacgPassword = runCatching { store.getState(KEY_PICACG_REMEMBER) }.getOrNull() == "1"
         autoLoginPicacg = runCatching { store.getState(KEY_PICACG_AUTOLOGIN) }.getOrNull() == "1"
-        // 需求：每次启动都回到「漫蛙 · 一般向 · 分类」。
-        // 之前会恢复上次的源，导致切到 JM 后重开还是 JM；这里固定用 START_SOURCE。
-        source = START_SOURCE
+        // 平台开关：默认全开；老库没有这些 key 时按启用处理。
+        link.loadSwitches(store)
+        // 坏数据/全部关闭时至少保留漫蛙
+        if (!link.manwaEnabled && !link.jmEnabled && !link.picacgEnabled) link.manwaEnabled = true
+
+        // 需求：每次启动默认回到「漫蛙 · 一般向 · 分类」；
+        // 如果用户在启动设置里关掉了漫蛙，则落到第一个启用的平台。
+        source = when {
+            link.manwaEnabled -> START_SOURCE
+            link.jmEnabled -> ContentSource.JM
+            else -> ContentSource.PICACG
+        }
         manwaMode = START_MANWA_MODE
         manwaGender = START_MANWA_GENDER
         manwaTags = emptyList()
+        loadBrowseTabs()
+        ensurePicacgCategories()
+        link.refreshImageHostGroups()
         readerMode = runCatching { store.getState(KEY_READER_MODE) }.getOrNull()
             ?.let { if (it == "paged") ReaderMode.PAGED else ReaderMode.WEBTOON }
             ?: ReaderMode.WEBTOON
@@ -2435,363 +2050,227 @@ class AppState(
 
     // ==================== 启动 ====================
 
-    /** 读配置 -> 探测线路 -> 选最快 -> 加载排行榜。重复调用只生效一次。 */
     /**
-     * 启动测速：把三个源各自的最佳线路算出来并缓存。
+     * 启动测速：只测启用的平台。
      *
-     * 之后启动、切源都用缓存，不再每次现测；只有某条线路失效时才对该源重测。
+     * 24 小时内的快测缓存命中时直接沿用计划线路；否则完整探测并更新缓存。
+     * `link.prepareGeneration` 变化会让旧一轮在下一个检查点退出。
      */
     suspend fun prepareRoutes() {
-        if (preparingRoutes || routesReady) return
-        preparingRoutes = true
-        routeSteps = listOf(
-            RouteStep("漫蛙", "等待…"),
-            RouteStep("JM", "等待…"),
-            RouteStep("哔咔", "等待…"),
-        )
-        fun step(index: Int, status: String, detail: String = "", done: Boolean = false) {
-            routeSteps = routeSteps.toMutableList().also {
-                it[index] = it[index].copy(status = status, detail = detail, done = done)
-            }
-        }
+        if (link.preparingRoutes || link.routesReady) return
+        link.preparingRoutes = true
+        val generation = link.prepareGeneration
+        val forceFull = link.forceFullProbe
+        link.forceFullProbe = false
+        fun cancelled() = generation != link.prepareGeneration
 
         try {
-            val config = runCatching { RouteConfigLoader.load() }.getOrNull()
-            val manwaPool = if (config != null) fullLinePool(config.normalizedLines, config.sources) else availableLines
-            val jmPool = if (config != null) fullLinePool(jmLineCandidates(config.normalizedLines2), config.sources2) else availableLines2
-            availableLines = manwaPool
-            availableLines2 = jmPool
-            manwaImageCandidates = config?.sources.orEmpty()
-            jmImageCandidates = config?.sources2.orEmpty()
-            manwaApiCount = config?.normalizedLines?.size ?: 0
-            manwaBackupCount = config?.sources?.size ?: 0
-            jmApiCount = config?.normalizedLines2?.size ?: 0
-            jmBackupCount = config?.sources2?.size ?: 0
+            val config = routeConfigLoader()
             if (config != null) {
-                configVersion = config.version
-                configIsBundled = RouteConfigLoader.isUsingBundled()
-                jmImageHost = config.sources2.firstOrNull().orEmpty()
+                link.applyPools(config)
+                applyConfigMeta(config)
+                // 沿用测速选中的 JM 图源；没有才退回配置第一条
+                jmImageHost = link.planJmImage.ifBlank { config.sources2.firstOrNull().orEmpty() }
+            }
+            val manwaPool = link.availableLines
+            val jmPool = link.availableLines2
+            if (cancelled()) return
+
+            link.routeSteps = STARTUP_PLATFORMS.map { platform ->
+                if (isSourceEnabled(platform.source)) PlatformProbe.pending(platform.label)
+                else PlatformProbe.disabled(platform.label)
             }
 
-            // 漫蛙：并行测速，取最快
-            // 先测历史快的（有记录的排前面），命中就不用测剩下上百条
-            val manwaOrdered = orderedByHistory(manwaPool)
-            val fastLimit = 16
-            step(0, "测速中（优先历史 ${minOf(fastLimit, manwaOrdered.size)} 条）…")
-            var manwaProbe = runCatching { RouteSelector.pickFastest(manwaOrdered.take(fastLimit), 6_000) }.getOrNull()
-            if (manwaProbe == null && manwaOrdered.size > fastLimit) {
-                step(0, "测速中（其余 ${manwaOrdered.size - fastLimit} 条）…")
-                manwaProbe = runCatching { RouteSelector.pickFastest(manwaOrdered.drop(fastLimit), 6_000) }.getOrNull()
-            }
-            val manwaBest = manwaProbe?.line
-            if (manwaProbe != null) recordProbeHistory(manwaProbe.line, manwaProbe.millis)
-            if (manwaBest != null) {
-                planManwa = manwaBest
-                runCatching { store.putState(KEY_PLAN_MANWA, manwaBest) }
-                // 图源单独测速（线路管 API，图源管图片，和手机端一致）
-                val imageBest = runCatching { ImageHostPicker.pickFastest(config?.sources.orEmpty(), 3_000) }.getOrNull()
-                if (imageBest != null) {
-                    // 只记录为「推荐图源」，不自动切换：根路径探测通不代表章节图片能取到
-                    planManwaImage = imageBest.first
-                    runCatching { store.putState(KEY_PLAN_MANWA_IMAGE, imageBest.first) }
-                }
-                step(
-                    0,
-                    "已选最快",
-                    manwaBest.removePrefix("https://").removePrefix("http://") +
-                        (planManwaImage.takeIf { it.isNotBlank() }?.let { " · 图源 $it" } ?: ""),
-                    done = true,
-                )
-            } else {
-                // 探测失败：保留上次能用的线路，别把用户晾成「未选择」
-                val previous = planManwa
-                if (previous.isNotBlank()) {
-                    step(0, "探测失败，沿用上次", previous.removePrefix("https://").removePrefix("http://"), done = true)
-                } else {
-                    planManwa = ""
-                    step(0, "全部不可用", "稍后可在设置里重新测速", done = true)
-                }
-            }
+            val enabled = enabledNetworkSources()
+            if (enabled.isEmpty()) return
 
-            // JM：并发探测（/setting 轻量，串行会拖到几十秒），取最快
-            step(1, "测速中（${jmPool.size} 条）…")
-            var jmBest: Pair<String, Long>? = null
-            val jmHost = jmImageHost
-            if (jmHost.isNotBlank()) {
-                val candidates = orderedByHistory(jmPool).take(JM_PROBE_LIMIT)
-                val results: List<Pair<String, Long>> = kotlinx.coroutines.coroutineScope {
-                    val scope = this
-                    scope.run {
-                        candidates.map { candidate ->
-                            async(kotlinx.coroutines.Dispatchers.IO) {
-                                val started = System.currentTimeMillis()
-                                val ok = runCatching {
-                                    JmApi({ candidate }, { jmHost }, JmClients.api(5_000)).setting()
-                                }.isSuccess
-                                candidate to if (ok) System.currentTimeMillis() - started else Long.MAX_VALUE
-                            }
-                        }.map { it.await() }
+            if (!forceFull && fastProbeCacheFresh(clock())) {
+                link.lastProbeWasCached = true
+                link.routeSteps = STARTUP_PLATFORMS.map { platform ->
+                    if (!isSourceEnabled(platform.source)) {
+                        PlatformProbe.disabled(platform.label)
+                    } else {
+                        val plan = link.planOf(platform.source)
+                        PlatformProbe.cached(
+                            name = platform.label,
+                            picked = plan,
+                            image = link.imagePlanOf(platform.source),
+                            pickedMs = probeHistoryOf(plan) ?: 0L,
+                        )
                     }
                 }
-                jmBest = results.filter { it.second != Long.MAX_VALUE }.minByOrNull { it.second }
-                jmBest?.let { recordProbeHistory(it.first, it.second) }
+                return
             }
-            if (jmBest != null) {
-                planJm = jmBest.first
-                runCatching { store.putState(KEY_PLAN_JM, jmBest.first) }
-                val jmImageBest = runCatching { ImageHostPicker.pickFastest(config?.sources2.orEmpty(), 3_000) }.getOrNull()
-                if (jmImageBest != null) {
-                    planJmImage = jmImageBest.first
-                    runCatching { store.putState(KEY_PLAN_JM_IMAGE, jmImageBest.first) }
+            link.lastProbeWasCached = false
+
+            // 漫蛙：只测真正像 API 线路的候选，图源单独测速
+            if (isSourceEnabled(ContentSource.MANWA)) {
+                if (cancelled()) return
+                link.setRouteStep(ContentSource.MANWA, PlatformProbe.pending("漫蛙").copy(note = "测速中…"))
+                val results = probeSafely({ platformProber.probeManwa(manwaPool, 6_000) }, emptyList())
+                if (cancelled()) return
+                val best = results.filter { it.ok }.minByOrNull { it.millis }
+                val image = probeImageHostsFor("漫蛙", link.manwaImageCandidates)
+                if (best != null) {
+                    link.planManwa = best.line
+                    runCatching { store.putState(KEY_PLAN_MANWA, best.line) }
+                    recordProbeHistory(best.line, best.millis)
                 }
-                step(
-                    1,
-                    "已选最快",
-                    jmBest.first.removePrefix("https://") +
-                        (planJmImage.takeIf { it.isNotBlank() }?.let { " · 图源 $it" } ?: ""),
-                    done = true,
+                if (image != null) {
+                    link.planManwaImage = image.first
+                    runCatching { store.putState(KEY_PLAN_MANWA_IMAGE, image.first) }
+                }
+                link.setRouteStep(
+                    ContentSource.MANWA,
+                    summarize(
+                        name = "漫蛙",
+                        results = results,
+                        previous = link.planManwa,
+                        image = image?.first.orEmpty(),
+                        imageFallback = link.planManwaImage,
+                    ).copy(total = manwaPool.size, note = probeNote(results, link.planManwa)),
                 )
-            } else {
-                planJm = ""
-                step(1, "全部不可用", "", done = true)
             }
 
-            // 哔咔：两条线路，串行测
-            step(2, "测速中（${PicacgHosts.API.size} 条）…")
-            val picacgResults: List<Pair<String, Long>> = kotlinx.coroutines.coroutineScope {
-                val scope = this
-                scope.run {
-                    PicacgHosts.API.map { candidate ->
-                        async(kotlinx.coroutines.Dispatchers.IO) {
-                            val started = System.currentTimeMillis()
-                            // /init 必须带签名头（裸请求 400），用 PicacgApi 统一签名
-                            val reachable = runCatching {
-                                PicacgApi(baseUrl = { candidate }, token = { "" }, imageHost = { picacgImageHost }, client = PicacgClients.api(callTimeoutMs = 4_000)).probe()
-                            }.getOrDefault(false)
-                            candidate to if (reachable) System.currentTimeMillis() - started else Long.MAX_VALUE
-                        }
-                    }.map { it.await() }
+            // JM：/setting 轻量，按历史优先最多测 JM_PROBE_LIMIT 条
+            if (isSourceEnabled(ContentSource.JM)) {
+                if (cancelled()) return
+                link.setRouteStep(ContentSource.JM, PlatformProbe.pending("JM").copy(note = "测速中…"))
+                if (jmImageHost.isBlank()) {
+                    link.setRouteStep(
+                        ContentSource.JM,
+                        PlatformProbe(name = "JM", done = true, error = "配置里没有 JM 图源（sources2）"),
+                    )
+                } else {
+                    val candidates = orderedByHistory(jmPool).take(JM_PROBE_LIMIT)
+                    val results = probeSafely(
+                        { platformProber.probeJm(candidates, jmImageHost, 5_000) },
+                        emptyList(),
+                    )
+                    if (cancelled()) return
+                    val best = results.filter { it.ok }.minByOrNull { it.millis }
+                    val image = probeImageHostsFor("JM", link.jmImageCandidates)
+                    if (best != null) {
+                        link.planJm = best.line
+                        runCatching { store.putState(KEY_PLAN_JM, best.line) }
+                        recordProbeHistory(best.line, best.millis)
+                    }
+                    if (image != null) {
+                        link.planJmImage = image.first
+                        runCatching { store.putState(KEY_PLAN_JM_IMAGE, image.first) }
+                    }
+                    link.setRouteStep(
+                        ContentSource.JM,
+                        summarize(
+                            name = "JM",
+                            results = results,
+                            previous = link.planJm,
+                            image = image?.first.orEmpty(),
+                            imageFallback = link.planJmImage,
+                        ).copy(total = jmPool.size, note = probeNote(results, link.planJm)),
+                    )
                 }
             }
-            val picacgBest = picacgResults.filter { it.second != Long.MAX_VALUE }.minByOrNull { it.second }
-            picacgBest?.let { recordProbeHistory(it.first, it.second) }
-            if (picacgBest != null) {
-                planPicacg = picacgBest.first
-                runCatching { store.putState(KEY_PLAN_PICACG, picacgBest.first) }
-                val picacgImageBest = runCatching { ImageHostPicker.pickFastest(PICACG_IMAGE_CANDIDATES, 3_000) }.getOrNull()
-                if (picacgImageBest != null) {
-                    planPicacgImage = picacgImageBest.first
-                    runCatching { store.putState(KEY_PLAN_PICACG_IMAGE, picacgImageBest.first) }
+
+            // 哔咔：内置线路池 + 图源候选
+            if (isSourceEnabled(ContentSource.PICACG)) {
+                if (cancelled()) return
+                link.setRouteStep(ContentSource.PICACG, PlatformProbe.pending("哔咔").copy(note = "测速中…"))
+                val results = probeSafely({ platformProber.probePicacg(link.picacgLines, 4_000) }, emptyList())
+                if (cancelled()) return
+                val best = results.filter { it.ok }.minByOrNull { it.millis }
+                val image = probeImageHostsFor("哔咔", link.picacgImageCandidates)
+                if (best != null) {
+                    link.planPicacg = best.line
+                    runCatching { store.putState(KEY_PLAN_PICACG, best.line) }
+                    recordProbeHistory(best.line, best.millis)
                 }
-                step(
-                    2,
-                    "已选最快",
-                    picacgBest.first.removePrefix("https://") +
-                        (planPicacgImage.takeIf { it.isNotBlank() }?.let { " · 图源 $it" } ?: ""),
-                    done = true,
+                if (image != null) {
+                    link.planPicacgImage = image.first
+                    runCatching { store.putState(KEY_PLAN_PICACG_IMAGE, image.first) }
+                }
+                link.setRouteStep(
+                    ContentSource.PICACG,
+                    summarize(
+                        name = "哔咔",
+                        results = results,
+                        previous = link.planPicacg,
+                        image = image?.first.orEmpty(),
+                        imageFallback = link.planPicacgImage,
+                    ).copy(total = link.picacgLines.size, note = probeNote(results, link.planPicacg)),
                 )
-            } else {
-                planPicacg = ""
-                step(2, "全部不可用", "", done = true)
             }
+
+            // 测速选中的图源要立刻进图源池的顺序里（换域名/改写裸 IP 都按它优先）
+            if (!cancelled()) link.refreshImageHostGroups()
+            if (!cancelled()) markFullProbeDone()
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (error: Exception) {
+            this.error = "启动测速失败：${error.message ?: error::class.simpleName}"
         } finally {
-            preparingRoutes = false
-            routesReady = true
+            if (generation == link.prepareGeneration) {
+                link.preparingRoutes = false
+                link.routesReady = true
+            }
         }
     }
 
-    /** 手动重新测速（设置页/失效时调用）。 */
-    suspend fun reprobeRoutes() {
-        routesReady = false
-        prepareRoutes()
+    /**
+     * 重置测速轮次，StartupScreen 的 LaunchedEffect 会自动启动新一轮。
+     *
+     * @param forceFull true = 手动“重新完整测速”，忽略 24 小时快测缓存；
+     *                  false = 平台开关变化，允许未变化的平台继续用缓存。
+     */
+    suspend fun reprobeRoutes(forceFull: Boolean = false) {
+        // 已排队的“完整测速”不会被随后的平台开关降级成快测
+        link.forceFullProbe = link.forceFullProbe || forceFull
+        link.prepareGeneration++
+        link.preparingRoutes = false
+        link.routesReady = false
+        link.lastProbeWasCached = false
+        link.routeSteps = STARTUP_PLATFORMS.map { platform ->
+            if (isSourceEnabled(platform.source)) PlatformProbe.pending(platform.label)
+            else PlatformProbe.disabled(platform.label)
+        }
     }
+
+    private suspend fun <T> probeSafely(block: suspend () -> T, fallback: T): T =
+        try {
+            block()
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            fallback
+        }
+
+    /**
+     * 引导当前源。
+     *
+     * 只做壳层的事：读配置、刷线路池、清错误、置 busy。至于「这个源该怎么连」
+     * （选哪条线路、要不要探测、要不要登录）由各源自己的 [SourceApi.connect] 决定，
+     * 这里不再出现 `if (source == ContentSource.X)`。
+     */
     suspend fun bootstrap() {
         if (booted) return
+        if (source.isNetworkSource() && !isSourceEnabled(source)) {
+            val fallback = enabledNetworkSources().firstOrNull()
+            if (fallback == null) {
+                error = "所有平台都已关闭：请至少启用一个"
+                booted = true
+                return
+            }
+            source = fallback
+        }
         busy = true
         error = null
         try {
             autoLoginPicacgIfNeeded()
             status = "读取线路配置…"
             val config = RouteConfigLoader.load()
-            // 与手机端一致：API 线路 + 备用域名（sources/sources2）都算线路池
-            val manwaPool = fullLinePool(config.normalizedLines, config.sources)
-            val jmPool = fullLinePool(jmLineCandidates(config.normalizedLines2), config.sources2)
-            availableLines = manwaPool
-            availableLines2 = jmPool
-            manwaImageCandidates = config.sources
-            jmImageCandidates = config.sources2
-            manwaApiCount = config.normalizedLines.size
-            manwaBackupCount = config.sources.size
-            jmApiCount = config.normalizedLines2.size
-            jmBackupCount = config.sources2.size
-            configVersion = config.version
-            configIsBundled = RouteConfigLoader.isUsingBundled()
-
-            // JM 源：线路与图源都来自配置的 lines2 / sources2
-            if (source == ContentSource.JM) {
-                jmImageHost = config.sources2.firstOrNull().orEmpty()
-                if (jmImageHost.isBlank()) {
-                    error = "配置里没有 JM 图源域名（sources2）"
-                    return
-                }
-                // 优先用启动测速缓存；失效才现场重新测（命中 2 条即停）
-                suspend fun probeJmBest(): String? {
-                    val probes = mutableListOf<Pair<String, Long>>()
-                    for (candidate in jmPool.take(JM_PROBE_LIMIT)) {
-                        val started = System.currentTimeMillis()
-                        val ok = runCatching {
-                            JmApi({ candidate }, { jmImageHost }, JmClients.api(4_000)).setting()
-                        }.isSuccess
-                        if (ok) {
-                            probes += candidate to (System.currentTimeMillis() - started)
-                            if (probes.size >= 2) break
-                        }
-                    }
-                    return probes.minByOrNull { it.second }?.first
-                }
-
-                status = if (planJm.isNotBlank()) "使用测速结果…" else "自动选最快 JM 线路（${jmPool.size} 条）…"
-                var jmChosen: String? = planJm.takeIf { it.isNotBlank() } ?: probeJmBest()
-                if (jmChosen == null && planJm.isNotBlank()) {
-                    // 缓存失效：清掉缓存重测一次
-                    planJm = ""
-                    runCatching { store.putState(KEY_PLAN_JM, "") }
-                    showNotice("JM 缓存线路失效，正在重新测速…")
-                    status = "重新测速 JM（${jmPool.size} 条）…"
-                    jmChosen = probeJmBest()
-                    if (jmChosen != null) {
-                        planJm = jmChosen
-                        runCatching { store.putState(KEY_PLAN_JM, jmChosen) }
-                    }
-                }
-                val chosen = jmChosen
-                if (chosen == null) {
-                    error = "所有 JM 线路都不可用（已重新测速仍失败）"
-                    return
-                }
-                line = chosen
-                jm = JmApi({ chosen }, { jmImageHost })
-                runCatching { store.putState(KEY_LAST_LINE2, chosen) }
-                booted = true
-                // 必须主动加载一次：否则切到 JM 后浏览页是空的，要点一下分类才有内容
-                status = "加载 JM 推荐…"
-                loadRank()
-                status = ""
-                return
-            }
-            if (source == ContentSource.PLUGIN) {
-                if (plugins.isEmpty()) reloadPlugins()
-                if (activePlugin == null) {
-                    error = "没有可用的插件源：把 jar 放进插件目录后到设置里重新加载"
-                    booted = true
-                    status = ""
-                    return
-                }
-                booted = true
-                loadRank()
-                status = ""
-                return
-            }
-            if (source == ContentSource.LOCAL) {
-                rescanLocal()
-                booted = true
-                status = ""
-                if (localRoot.isBlank()) error = "还没有选择本地目录：请到「设置」里选择漫画文件夹"
-                return
-            }
-
-            // PicACG：线路固定为内置池，逐条探测（用一次必然失败的登录判断可达性）
-            if (source == ContentSource.PICACG) {
-                status = if (planPicacg.isNotBlank()) "使用测速结果…" else "探测 PicACG 线路（${PicacgHosts.API.size} 条）…"
-                // 探测只判断"服务器有没有响应"，不用假账号走登录接口：
-                // 登录接口对无效账号也会返回错误 JSON，容易被误判成不可用。
-                val chosen = if (planPicacg.isNotBlank()) {
-                    planPicacg
-                } else {
-                    val picacgProbes = mutableListOf<Pair<String, Long>>()
-                    for (candidate in PicacgHosts.API) {
-                        val started = System.currentTimeMillis()
-                        val reachable = runCatching {
-                            PicacgApi(baseUrl = { candidate }, token = { "" }, imageHost = { picacgImageHost }, client = PicacgClients.api(callTimeoutMs = 4_000)).probe()
-                        }.getOrDefault(false)
-                        if (reachable) picacgProbes += candidate to (System.currentTimeMillis() - started)
-                    }
-                    picacgProbes.minByOrNull { it.second }?.first
-                }
-                if (chosen == null) {
-                    error = "所有 PicACG 线路都不可用（${PicacgHosts.API.size} 条都探测失败）：检查网络或稍后再试"
-                    return
-                }
-                line = chosen
-                runCatching { store.putState(KEY_LAST_LINE3, chosen) }
-                // 写回测速缓存：下次进哔咔直接用，不再重测
-                if (planPicacg != chosen) {
-                    planPicacg = chosen
-                    runCatching { store.putState(KEY_PLAN_PICACG, chosen) }
-                }
-                picacg = PicacgApi(baseUrl = { chosen }, token = { picacgToken }, imageHost = { picacgImageHost })
-                booted = true
-                // token 可能已过期：先试一次浏览，失败且开了自动登录就重登
-                if (picacgLoggedIn) {
-                    val tokenOk = runCatching { picacg!!.browse(1) }.isSuccess
-                    if (!tokenOk) autoLoginPicacgIfNeeded(force = true)
-                }
-                if (picacgCategories.isEmpty()) ensurePicacgCategories()
-                if (!picacgLoggedIn) {
-                    error = "PicACG 需要先登录：请到「设置」里填写账号"
-                    status = ""
-                    return
-                }
-                status = "加载 PicACG 列表…"
-                loadRank()
-                status = ""
-                return
-            }
-            pinnedLine = runCatching { store.getState(KEY_PINNED_LINE) }.getOrNull()?.takeIf { it.isNotBlank() }
-
-            // 启动测速已经把最优线路算好了（planManwa 缓存），这里直接用；
-            // 只有缓存为空（测速全失败）时才现场测一次。
-            val pinned = pinnedLine
-            var fastest = if (pinned != null) {
-                val probe = RouteSelector.probe(listOf(pinned), 4_000).firstOrNull()
-                if (probe?.ok == true) {
-                    status = "使用固定线路…"
-                    probe
-                } else {
-                    status = "固定线路不可用，自动选最快…"
-                    showNotice("固定线路不可用（${pinned.removePrefix("https://")}），已临时自动切换")
-                    RouteSelector.pickFastest(manwaPool, 6_000)
-                }
-            } else {
-                val cached = planManwa.takeIf { it.isNotBlank() }
-                if (cached != null) {
-                    status = "使用测速结果…"
-                    com.zycomic.app.net.LineProbe(cached, true, 0, "")
-                } else {
-                    status = "自动选最快线路（${manwaPool.size} 条）…"
-                    RouteSelector.pickFastest(manwaPool, 6_000)
-                }
-            }
-            // 缓存线路失效：清掉缓存并重测一次
-            if (fastest == null && planManwa.isNotBlank()) {
-                showNotice("缓存线路已失效，正在重新测速…")
-                planManwa = ""
-                runCatching { store.putState(KEY_PLAN_MANWA, "") }
-                fastest = RouteSelector.pickFastest(manwaPool, 6_000)
-                if (fastest != null) {
-                    planManwa = fastest.line
-                    runCatching { store.putState(KEY_PLAN_MANWA, fastest.line) }
-                }
-            }
-            if (fastest == null) {
-                error = "所有线路都不可用。请检查网络，或在设置里点「重新测速全部线路」。"
-                return
-            }
-            connect(fastest.line)
-            runCatching { store.putState(KEY_LAST_LINE, fastest.line) }
-
-            status = "加载排行榜…"
-            loadRank()
+            link.applyPools(config)
+            applyConfigMeta(config)
+            currentSourceApi.connect(config)?.let { failure -> error = failure; return }
             booted = true
         } catch (e: Throwable) {
             // 注意：协程内部可能抛 Error（不是 Exception），这里一并兜住，避免弹系统错误框
@@ -2813,6 +2292,40 @@ class AppState(
      *
      * 线路顺序：配置里的 lines2 → 内置备用线路。
      */
+    /**
+     * 按需建立漫蛙会话（不切换当前源）。
+     *
+     * 全局搜索/宇总跳转时当前源可能是 JM，不能靠 `bootstrap()`——它只会连当前源。
+     * 线路用测速结果优先，`ResilientManwa` 内部自带逐条换线。
+     */
+    private suspend fun ensureManwaSession(): Boolean {
+        if (session != null) return true
+        if (link.availableLines.isEmpty()) {
+            runCatching { routeConfigLoader() }.getOrNull()?.let { link.applyPools(it) }
+        }
+        val pool = link.availableLines
+        if (pool.isEmpty()) return false
+        val initial = link.planManwa.takeIf { it.isNotBlank() && it in pool } ?: orderedByHistory(pool).firstOrNull() ?: return false
+        val client = ResilientManwa(
+            lines = pool,
+            initialLine = initial,
+            onLineChange = { switched ->
+                line = switched
+                runCatching { store.putState(KEY_LAST_LINE, switched) }
+            },
+            cookieJar = manwaCookies,
+        )
+        val ok = runCatching {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { client.call { it.rank(0, 1) } }
+        }.isSuccess
+        if (!ok) return false
+        session = client
+        line = client.currentLine
+        link.planManwa = client.currentLine
+        runCatching { store.putState(KEY_PLAN_MANWA, client.currentLine) }
+        return true
+    }
+
     private suspend fun ensureJmClient(): Boolean {
         if (jm != null) return true
         val host = jmImageHost.takeIf { it.isNotBlank() } ?: runCatching {
@@ -2821,12 +2334,18 @@ class AppState(
         if (host.isBlank()) return false
         jmImageHost = host
 
+        // 先试测速选中的线路，再按历史顺序试少量候选：
+        // 20 条全试一遍会卡几十秒，全局搜索会以为“卡死”。
         val last = runCatching { store.getState(KEY_LAST_LINE2) }.getOrNull()?.takeIf { it.isNotBlank() }
-        val lines = routeCandidates(last, jmLineCandidates(availableLines2))
+        val lines = (listOfNotNull(link.planJm.takeIf { it.isNotBlank() }) +
+            orderedByHistory(routeCandidates(last, link.availableLines2)))
+            .distinct()
+            .take(ENSURE_CLIENT_TRIES)
         for (candidate in lines) {
-            val probe = JmApi({ candidate }, { host }, JmClients.api(8_000))
-            if (runCatching { probe.search("test", page = 1) }.isSuccess) {
+            val probe = JmApi({ candidate }, { host }, JmClients.api(6_000))
+            if (runCatching { probe.setting() }.isSuccess) {
                 jm = JmApi({ candidate }, { host })
+                link.planJm = candidate
                 runCatching { store.putState(KEY_LAST_LINE2, candidate) }
                 return true
             }
@@ -2839,7 +2358,11 @@ class AppState(
         if (picacg != null) return true
         val token = picacgToken?.takeIf { it.isNotBlank() } ?: return false
         val lastHost = runCatching { store.getState(KEY_LAST_LINE3) }.getOrNull()?.takeIf { it.isNotBlank() }
-        for (candidate in routeCandidates(lastHost, PicacgHosts.API)) {
+        val hosts = (listOfNotNull(link.planPicacg.takeIf { it.isNotBlank() }) +
+            routeCandidates(lastHost, link.picacgLines))
+            .distinct()
+            .take(ENSURE_CLIENT_TRIES)
+        for (candidate in hosts) {
             val probe = PicacgApi(baseUrl = { candidate }, token = { token }, client = PicacgClients.api())
             if (runCatching { probe.browse(1) }.isSuccess) {
                 picacgHost = candidate
@@ -2847,7 +2370,7 @@ class AppState(
                 picacg = PicacgApi(
                     baseUrl = { candidate },
                     token = { token },
-                    imageHost = { picacgImageHost },
+                    imageHost = { link.picacgImageHost },
                 )
                 return true
             }
@@ -2855,30 +2378,51 @@ class AppState(
         return false
     }
     private fun requireClient(): Boolean {
-        val ready = if (source == ContentSource.JM) jm != null else session != null
+        val target = activeSource()
+        val ready = if (target == ContentSource.PLUGIN) activePlugin != null else hasLiveClient(target)
         if (!ready) {
             error = "尚未连接到内容源：请检查网络，或到「设置」里换一条线路"
         }
         return ready
     }
+
+    /**
+     * 确保某个源已有可用连接。
+     *
+     * 全局搜索可能从 JM 跳到漫蛙的条目：这时不能只切 UI 上的来源，
+     * 还得把这个源自己的客户端连上，否则详情/章节会打到错误的源上。
+     */
+    private suspend fun ensureSourceReady(target: ContentSource): Boolean = when (target) {
+        ContentSource.LOCAL -> true
+        ContentSource.PLUGIN -> {
+            if (plugins.isEmpty()) reloadPlugins()
+            activePlugin != null
+        }
+        ContentSource.MANWA -> ensureManwaSession()
+        ContentSource.JM -> ensureJmClient()
+        ContentSource.PICACG -> {
+            autoLoginPicacgIfNeeded()
+            ensurePicacgClient()
+        }
+    }
     /** 上次静默测速时间，避免抖动时反复全量测速。 */
     private var lastSilentProbeAt = 0L
 
     /**
-     * 静默重测漫蛙线路：不切回启动界面、不重置 routesReady。
+     * 静默重测漫蛙线路：不切回启动界面、不重置 link.routesReady。
      * 返回是否成功选中并连上一条新线路。
      */
     private suspend fun silentReprobeManwa(force: Boolean = false): Boolean {
         val now = System.currentTimeMillis()
         if (!force && now - lastSilentProbeAt < 10_000L) return false
         lastSilentProbeAt = now
-        val pool = orderedByHistory(availableLines).take(24)
+        val pool = orderedByHistory(link.availableLines).take(24)
         if (pool.isEmpty()) return false
         status = "线路抖动，正在重新测速…"
         val probe = runCatching { RouteSelector.pickFastest(pool, 5_000) }.getOrNull()
         status = ""
         if (probe == null) return false
-        planManwa = probe.line
+        link.planManwa = probe.line
         runCatching { store.putState(KEY_PLAN_MANWA, probe.line) }
         recordProbeHistory(probe.line, probe.millis)
         connect(probe.line)
@@ -2909,11 +2453,11 @@ class AppState(
         } catch (cancel: kotlinx.coroutines.CancellationException) {
             throw cancel
         } catch (error: Exception) {
-            val alternative = orderedByHistory(jmLineCandidates(availableLines2))
-                .firstOrNull { it != planJm && it.isNotBlank() } ?: throw error
+            val alternative = orderedByHistory(link.availableLines2)
+                .firstOrNull { it != link.planJm && it.isNotBlank() } ?: throw error
             val rebuilt = com.zycomic.app.net.JmApi({ alternative }, { jmImageHost }, com.zycomic.app.net.JmClients.api(10_000))
             jm = rebuilt
-            planJm = alternative
+            link.planJm = alternative
             runCatching { store.putState(KEY_PLAN_JM, alternative) }
             block(rebuilt)
         }
@@ -2927,179 +2471,570 @@ class AppState(
             .any { text.contains(it, ignoreCase = true) }
     }
 
-    // ==================== 列表 ====================
+    // ==================== 内容源适配器 ====================
+    //
+    // 五个源各自实现 SourceApi，AppState 只认接口，不再写 if (source == ...) 分支。
+    // 新增一个源 = 新增一个 adapter + 注册到 sourceApiOf()，其余方法零改动。
 
-    /** @param type 0 人气 / 1 新番 / 2 完结；@param loadMore 追加下一页而不是重载 */
-    suspend fun loadRank(type: Int = 0, loadMore: Boolean = false) {
-        if (source == ContentSource.PLUGIN) {
-            val plugin = activePlugin ?: run {
-                error = "没有可用的插件源：把 jar 放进插件目录后到设置里重新加载"
-                return
+    private val sourceApis: Map<ContentSource, SourceApi> by lazy {
+        mapOf(
+            ContentSource.MANWA to ManwaSourceApi(),
+            ContentSource.JM to JmSourceApi(),
+            ContentSource.PICACG to PicacgSourceApi(),
+            ContentSource.LOCAL to LocalSourceApi(),
+            ContentSource.PLUGIN to PluginSourceApi(),
+        )
+    }
+
+    private fun sourceApiOf(target: ContentSource): SourceApi = sourceApis[target] ?: sourceApis.getValue(ContentSource.MANWA)
+
+    /** 测试用：拿到某个源的接口实现。 */
+    internal fun apiForTest(target: ContentSource): SourceApi = sourceApiOf(target)
+
+    /** 测试用：当前生效的来源（含全局搜索的临时覆盖）。 */
+    internal fun currentSourceIdForTest(): ContentSource = currentSourceApi.id
+
+    /** 测试用：直接设置来源覆盖，模拟全局搜索跳转。 */
+    internal fun overrideSourceForTest(target: ContentSource?): ContentSource? {
+        overrideSource = target
+        return overrideSource
+    }
+
+    /** 测试用：读取来源覆盖（null = 没有覆盖）。 */
+    internal fun overrideValueForTest(): ContentSource? = overrideSource
+
+    /** 测试用：注入「配置里出现了未知字段」的状态。 */
+    internal fun configUnknownFieldsForTest(fields: List<String>) {
+        configUnknownFields = fields
+    }
+
+    /** 测试用：直接注入漫蛙登录态与签到结果（真实登录要联网）。 */
+    internal fun manwaStateForTest(
+        user: com.zycomic.app.net.ManwaUser?,
+        welfare: ManwaWelfareData? = null,
+        signDate: String = "",
+    ) {
+        manwaUser = user
+        manwaWelfare = welfare
+        manwaSignDate = signDate
+    }
+
+    /** 当前源的动作集合。 */
+    private val currentSourceApi: SourceApi get() = sourceApiOf(activeSource())
+
+    /** 章节标题覆盖（用户改过章节名时用修改后的）。 */
+    private fun applyChapterOverrides(mangaId: String, list: List<Chapter>): List<Chapter> = list.map { ch ->
+        val custom = chapterTitleOverride(mangaId, ch.id)
+        if (custom.isNullOrBlank()) ch else ch.copy(name = custom)
+    }
+
+    private fun noSession(): SourceException =
+        SourceException("尚未连接到内容源：请检查网络，或到「设置」里换一条线路")
+
+    /** 漫蛙：分类/排行榜、搜索、详情、章节、取图。 */
+    private inner class ManwaSourceApi : SourceApi {
+        override val id = ContentSource.MANWA
+
+        override suspend fun connect(config: com.zycomic.app.net.RemoteRouteConfig): String? {
+            val manwaPool = link.availableLines
+            pinnedLine = runCatching { store.getState(KEY_PINNED_LINE) }.getOrNull()?.takeIf { it.isNotBlank() }
+            // 启动测速已经把最优线路算好了（link.planManwa 缓存），这里直接用；
+            // 只有缓存为空（测速全失败）时才现场测一次。
+            val pinned = pinnedLine
+            var fastest = if (pinned != null) {
+                val probe = RouteSelector.probe(listOf(pinned), 4_000).firstOrNull()
+                if (probe?.ok == true) {
+                    status = "使用固定线路…"
+                    probe
+                } else {
+                    status = "固定线路不可用，自动选最快…"
+                    showNotice("固定线路不可用（${pinned.removePrefix("https://")}），已临时自动切换")
+                    RouteSelector.pickFastest(manwaPool, 6_000)
+                }
+            } else {
+                val cached = link.planManwa.takeIf { it.isNotBlank() }
+                if (cached != null) {
+                    status = "使用测速结果…"
+                    com.zycomic.app.net.LineProbe(cached, true, 0, "")
+                } else {
+                    status = "自动选最快线路（${manwaPool.size} 条）…"
+                    RouteSelector.pickFastest(manwaPool, 6_000)
+                }
             }
-            if (loadMore) loadingMore = true else busy = true
-            error = null
-            try {
-                val page = if (loadMore) rankPage + 1 else 1
-                runCatching { plugin.browse(page) }
-                    .onSuccess { items ->
-                        val mapped = items.map(::toPluginManga)
-                        rank = if (loadMore) (rank + mapped).distinctBy { it.id } else mapped
-                        rankPage = page
-                        rankHasMore = items.isNotEmpty()
-                    }
-                    .onFailure { if (it !is kotlinx.coroutines.CancellationException) error = "插件浏览失败：${it.message ?: it::class.simpleName}" +
-                        "（该源服务器可能被屏蔽，可到 设置 → 网络 配置代理后重试）" }
-            } finally {
-                busy = false
-                loadingMore = false
+            // 缓存线路失效：清掉缓存并重测一次
+            if (fastest == null && link.planManwa.isNotBlank()) {
+                showNotice("缓存线路已失效，正在重新测速…")
+                link.planManwa = ""
+                runCatching { store.putState(KEY_PLAN_MANWA, "") }
+                fastest = RouteSelector.pickFastest(manwaPool, 6_000)
+                if (fastest != null) {
+                    link.planManwa = fastest.line
+                    runCatching { store.putState(KEY_PLAN_MANWA, fastest.line) }
+                }
             }
-            return
+            val chosen = fastest ?: return "所有线路都不可用。请检查网络，或在设置里点「重新测速全部线路」。"
+            connect(chosen.line)
+            runCatching { store.putState(KEY_LAST_LINE, chosen.line) }
+            status = "加载排行榜…"
+            loadRank()
+            return null
         }
-        if (source == ContentSource.LOCAL) {
-            if (localItems.isEmpty()) rescanLocal()
-            rank = localItems
-            rankHasMore = false
-            if (localRoot.isBlank()) error = "还没有选择本地目录：请到「设置」里选择漫画文件夹"
-            return
-        }
-        if (source == ContentSource.MANWA && manwaMode == ManwaMode.CLASSES) {
-            val session = session ?: return
-            if (loadMore) loadingMore = true else busy = true
-            error = null
-            try {
-                val page = if (loadMore) rankPage + 1 else 1
+
+        override suspend fun browse(page: Int, type: Int): SourcePage {
+            val session = session ?: throw noSession()
+            if (manwaMode == ManwaMode.CLASSES) {
                 val gender = manwaGender
                 val area = manwaArea
                 val end = manwaEnd
                 val order = manwaOrder
                 val tag = com.zycomic.app.net.ManwaTags.toQuery(manwaTags)
-                var response = runCatching {
-                    session.call { it.classes(page, gender, tag, area, end, st = order) }
-                }
+                var response = runCatching { session.call { it.classes(page, gender, tag, area, end, st = order) } }
                 if (response.isFailure && isNetworkFailure(response.exceptionOrNull())) {
                     // 线路抖了：静默重测后重试一次（不切启动界面）
                     silentReprobeManwa()
                     val retrySession = session
                     if (retrySession != null) {
-                        response = runCatching {
-                            retrySession.call { it.classes(page, gender, tag, area, end, st = order) }
-                        }
+                        response = runCatching { retrySession.call { it.classes(page, gender, tag, area, end, st = order) } }
                     }
                 }
-                response
-                    .onSuccess { result ->
-                        val items = result.data?.list.orEmpty()
-                        rank = if (loadMore) (rank + items).distinctBy { it.id } else items.distinctBy { it.id }
-                        rankPage = page
-                        rankHasMore = items.isNotEmpty()
-                    }
-                    .onFailure { if (it !is kotlinx.coroutines.CancellationException) error = "分类加载失败：${it.message ?: it::class.simpleName}" }
-            } finally {
-                busy = false
-                loadingMore = false
+                val result = response.getOrElse {
+                    throw SourceException("分类加载失败：${it.message ?: it::class.simpleName}")
+                }
+                val items = result.data?.list.orEmpty().distinctBy { it.id }
+                return SourcePage(items, items.isNotEmpty())
             }
-            return
+            val response = runCatching { manwaCall { it.rank(type, page) } }
+                .getOrElse { throw SourceException("排行榜加载失败：${it.message ?: it::class.simpleName}") }
+            val list = response.data?.list.orEmpty().distinctBy { it.id }
+            return SourcePage(list, list.isNotEmpty())
         }
-        if (source == ContentSource.JM) {
-            // JM 的浏览层目前只接了 /promote（首页推荐）与 /categories/filter
-            if (!requireClient()) return
-            val client = jm ?: return
-            if (loadMore) loadingMore = true else busy = true
-            error = null
-            try {
-                val page = if (loadMore) rankPage + 1 else 1
-                val mode = jmMode
-                val category = jmCategory
-                val day = jmDay
-                val weekId = jmWeekId
-                val order = jmOrder
-                runCatching {
-                    when (mode) {
-                        JmBrowseMode.PROMOTE -> client.promote(page)
-                        JmBrowseMode.CATEGORY -> client.categories(page, category.ifBlank { "doujin" }, order)
-                        JmBrowseMode.SERIALIZATION -> client.serialization(page, day)
-                        JmBrowseMode.WEEK -> client.weekFilter(page, weekId)
+
+        override suspend fun search(keyword: String, page: Int): SourcePage {
+            if (keyword.isBlank()) return SourcePage(emptyList(), false)
+            session ?: throw noSession()
+            val response = runCatching { manwaCall { it.search(keyword, page) } }
+                .getOrElse { throw SourceException("搜索失败：${it.message ?: it::class.simpleName}") }
+            val list = response.data?.list.orEmpty().distinctBy { it.id }
+            val hint = if (list.isEmpty() && page == 1) "「$keyword」在漫蛙没有结果，试试顶栏的「全局」" else null
+            return SourcePage(list, list.isNotEmpty(), hint)
+        }
+
+        override suspend fun detail(manga: Manga, requireChapters: Boolean): Manga? {
+            if (session == null) return null
+            val found = runCatching { manwaCall { it.detail(manga.id) } }.getOrNull()?.data ?: return null
+            if (requireChapters && found.chapterList.isEmpty()) return null
+            return found.copy(chapterList = normalizedChapters(applyChapterOverrides(manga.id, found.chapterList)))
+        }
+
+        override suspend fun chapters(mangaId: String): List<Chapter> {
+            if (session == null) return emptyList()
+            return runCatching { manwaCall { it.detail(mangaId) } }
+                .getOrNull()
+                ?.data
+                ?.chapterList
+                .orEmpty()
+        }
+
+        override suspend fun pages(manga: Manga, chapter: Chapter): SourceChapterPages {
+            if (session == null) return SourceChapterPages(emptyList())
+            val content = runCatching { manwaCall { it.chapters(chapter.id) } }.getOrNull()?.data
+                ?: return SourceChapterPages(emptyList())
+            val host = resolveManwaImageHost(content)
+            // 记录本章可用的备用图源：图片 404/超时时换域名重试
+            readerImageHosts = buildList {
+                listOfNotNull(host).forEach { add(it) }
+                content.currentImgDomain?.takeIf { it.isNotBlank() }?.let { add(it) }
+                content.imgDomains?.let { addAll(it) }
+            }.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+            // 站点的 prev/next 没有时会给 0 / 空串，别把它当成合法章节
+            fun neighborId(raw: String?): String? =
+                raw?.trim()?.takeIf { it.isNotBlank() && it != "0" && it != chapter.id }
+            return SourceChapterPages(
+                urls = ChapterUrls.pages(content, host),
+                chapterName = content.name,
+                prevChapterId = neighborId(content.prev),
+                nextChapterId = neighborId(content.next),
+            )
+        }
+    }
+
+    /** 禁漫：推荐/分类/连载/周更、搜索、详情、章节、取图。 */
+    private inner class JmSourceApi : SourceApi {
+        override val id = ContentSource.JM
+
+        override suspend fun connect(config: com.zycomic.app.net.RemoteRouteConfig): String? {
+            val jmPool = link.availableLines2
+            // JM 源：线路与图源都来自配置的 lines2 / sources2
+            jmImageHost = link.planJmImage.ifBlank { config.sources2.firstOrNull().orEmpty() }
+            if (jmImageHost.isBlank()) return "配置里没有 JM 图源域名（sources2）"
+
+            // 优先用启动测速缓存；失效才现场重新测（命中 2 条即停）
+            suspend fun probeJmBest(): String? {
+                val probes = mutableListOf<Pair<String, Long>>()
+                for (candidate in jmPool.take(JM_PROBE_LIMIT)) {
+                    val started = System.currentTimeMillis()
+                    val ok = runCatching {
+                        JmApi({ candidate }, { jmImageHost }, JmClients.api(4_000)).setting()
+                    }.isSuccess
+                    if (ok) {
+                        probes += candidate to (System.currentTimeMillis() - started)
+                        if (probes.size >= 2) break
                     }
                 }
-                    .onSuccess { items ->
-                        val mapped = items.map { item ->
-                            Manga(
-                                id = item.id,
-                                name = item.name,
-                                author = item.author,
-                                picx = client.coverUrl(item.id),
-                            )
-                        }
-                        rank = if (loadMore) {
-                            (rank + mapped).distinctBy { it.id }
-                        } else {
-                            mapped.distinctBy { it.id }
-                        }
-                        rankPage = page
-                        rankHasMore = items.isNotEmpty()
-                    }
-                    .onFailure { if (it !is kotlinx.coroutines.CancellationException) error = "JM 浏览加载失败：${it.message ?: it::class.simpleName}" }
-            } finally {
-                busy = false
-                loadingMore = false
+                return probes.minByOrNull { it.second }?.first
             }
-            return
+
+            status = if (link.planJm.isNotBlank()) "使用测速结果…" else "自动选最快 JM 线路（${jmPool.size} 条）…"
+            var jmChosen: String? = link.planJm.takeIf { it.isNotBlank() } ?: probeJmBest()
+            if (jmChosen == null && link.planJm.isNotBlank()) {
+                // 缓存失效：清掉缓存重测一次
+                link.planJm = ""
+                runCatching { store.putState(KEY_PLAN_JM, "") }
+                showNotice("JM 缓存线路失效，正在重新测速…")
+                status = "重新测速 JM（${jmPool.size} 条）…"
+                jmChosen = probeJmBest()
+                if (jmChosen != null) link.setPlan(ContentSource.JM, jmChosen)
+            }
+            val chosen = jmChosen ?: return "所有 JM 线路都不可用（已重新测速仍失败）"
+            line = chosen
+            jm = JmApi({ chosen }, { jmImageHost })
+            runCatching { store.putState(KEY_LAST_LINE2, chosen) }
+            booted = true
+            // 必须主动加载一次：否则切到 JM 后浏览页是空的，要点一下分类才有内容
+            status = "加载 JM 推荐…"
+            loadRank()
+            return null
         }
-        if (source == ContentSource.PICACG) {
-            val client = picacg ?: run {
-                error = "PicACG 尚未初始化，请到设置里登录"
-                return
-            }
-            if (!picacgLoggedIn) {
-                error = "PicACG 需要先登录：请到「设置」里填写账号"
-                return
-            }
-            if (loadMore) loadingMore = true else busy = true
-            error = null
-            try {
-                val page = if (loadMore) rankPage + 1 else 1
-                runCatching { client.browse(page = page, sort = "dd", category = picacgCategory.ifBlank { null }) }
-                    .onSuccess { comics ->
-                        val mapped = comics.map(::toPicacgManga)
-                        rank = if (loadMore) (rank + mapped).distinctBy { it.id } else mapped.distinctBy { it.id }
-                        rankPage = page
-                        rankHasMore = comics.isNotEmpty()
+
+        override suspend fun browse(page: Int, type: Int): SourcePage {
+            val client = jm ?: throw noSession()
+            val items = runCatching {
+                when (jmMode) {
+                    JmBrowseMode.PROMOTE -> client.promote(page)
+                    JmBrowseMode.CATEGORY -> client.categories(page, jmCategory.ifBlank { "doujin" }, jmOrder)
+                    JmBrowseMode.SERIALIZATION -> client.serialization(page, jmDay)
+                    JmBrowseMode.WEEK -> {
+                        // 从标签页恢复时可能只有「周更」模式、没有期号：先补一次期号列表
+                        val id = jmWeekId.ifBlank {
+                            if (jmWeeks.isEmpty()) {
+                                jmWeeks = runCatching { client.weeks() }.getOrDefault(emptyList())
+                            }
+                            jmWeeks.firstOrNull()?.id.orEmpty().also { jmWeekId = it }
+                        }
+                        client.weekFilter(page, id)
                     }
-                    .onFailure { if (it !is kotlinx.coroutines.CancellationException) error = "PicACG 浏览失败：${it.message ?: it::class.simpleName}（可在设置里点「测试连接」查看详情）" }
-            } finally {
-                busy = false
-                loadingMore = false
-            }
-            return
+                }
+            }.getOrElse { throw SourceException("JM 浏览加载失败：${it.message ?: it::class.simpleName}") }
+            val mapped = items.map { item ->
+                Manga(id = item.id, name = item.name, author = item.author, picx = client.coverUrl(item.id))
+            }.distinctBy { it.id }
+            return SourcePage(mapped, items.isNotEmpty())
         }
-        val session = session ?: return
+
+        override suspend fun search(keyword: String, page: Int): SourcePage {
+            if (keyword.isBlank()) return SourcePage(emptyList(), false)
+            val client = jm ?: throw noSession()
+            val items = runCatching { jmSearchWithFallback(client, keyword, page) }
+                .getOrElse { throw SourceException("JM 搜索失败：${it.message ?: it::class.simpleName}") }
+            val mapped = items.map { item ->
+                Manga(id = item.id, name = item.name, author = item.author, picx = client.coverUrl(item.id))
+            }.distinctBy { it.id }
+            return SourcePage(mapped, items.isNotEmpty())
+        }
+
+        override suspend fun detail(manga: Manga, requireChapters: Boolean): Manga? {
+            val client = jm ?: return null
+            val album = runCatching { client.album(manga.id) }.getOrNull() ?: return null
+            // JM 对已下架/不存在的作品会返回占位专辑，名字就是那句提示
+            if (album.name.contains("不存在") || album.name.contains("下架")) return null
+            if (requireChapters && album.chapters.isEmpty()) return null
+            return Manga(
+                id = album.id,
+                name = album.name,
+                author = album.author,
+                text = album.description,
+                picx = client.coverUrl(album.id),
+                tags = album.tags.map { tag -> TagItem(name = tag) },
+                chapterList = normalizedChapters(applyChapterOverrides(manga.id, album.chapters.map { chapter ->
+                    Chapter(id = chapter.id, name = chapter.name, sort = chapter.sort)
+                })),
+            )
+        }
+
+        override suspend fun chapters(mangaId: String): List<Chapter> {
+            val client = jm ?: return emptyList()
+            return runCatching { client.album(mangaId) }.getOrNull()
+                ?.chapters
+                ?.map { Chapter(id = it.id, name = it.name, sort = it.sort) }
+                .orEmpty()
+        }
+
+        override suspend fun pages(manga: Manga, chapter: Chapter): SourceChapterPages {
+            val client = jm ?: return SourceChapterPages(emptyList())
+            val urls = runCatching { client.chapterImages(chapter.id) }.getOrDefault(emptyList())
+            readerImageHosts = listOfNotNull(jmImageHost.takeIf { it.isNotBlank() }) +
+                link.jmImageCandidates.map { it.trim().removePrefix("https://").removePrefix("http://") }
+            return SourceChapterPages(urls)
+        }
+    }
+
+    /** 哔咔：排行榜/分类、搜索、详情、章节、取图（需要登录）。 */
+    private inner class PicacgSourceApi : SourceApi {
+        override val id = ContentSource.PICACG
+
+        override suspend fun connect(config: com.zycomic.app.net.RemoteRouteConfig): String? {
+            // 线路固定为内置池，逐条探测
+            status = if (link.planPicacg.isNotBlank()) "使用测速结果…" else "探测 PicACG 线路（${link.picacgLines.size} 条）…"
+            // 探测只判断「服务器有没有响应」，不用假账号走登录接口：
+            // 登录接口对无效账号也会返回错误 JSON，容易被误判成不可用。
+            val chosen = if (link.planPicacg.isNotBlank()) {
+                link.planPicacg
+            } else {
+                val picacgProbes = mutableListOf<Pair<String, Long>>()
+                for (candidate in link.picacgLines) {
+                    val started = System.currentTimeMillis()
+                    val reachable = runCatching {
+                        PicacgApi(
+                            baseUrl = { candidate },
+                            token = { "" },
+                            imageHost = { link.picacgImageHost },
+                            client = PicacgClients.api(callTimeoutMs = 4_000),
+                        ).probe()
+                    }.getOrDefault(false)
+                    if (reachable) picacgProbes += candidate to (System.currentTimeMillis() - started)
+                }
+                picacgProbes.minByOrNull { it.second }?.first
+            } ?: return "所有 PicACG 线路都不可用（${link.picacgLines.size} 条都探测失败）：检查网络或稍后再试"
+
+            line = chosen
+            runCatching { store.putState(KEY_LAST_LINE3, chosen) }
+            // 写回测速缓存：下次进哔咔直接用，不再重测
+            if (link.planPicacg != chosen) link.setPlan(ContentSource.PICACG, chosen)
+            picacg = PicacgApi(baseUrl = { chosen }, token = { picacgToken }, imageHost = { link.picacgImageHost })
+            booted = true
+            // token 可能已过期：先试一次浏览，失败且开了自动登录就重登
+            if (picacgLoggedIn) {
+                val tokenOk = runCatching { picacg!!.browse(1) }.isSuccess
+                if (!tokenOk) autoLoginPicacgIfNeeded(force = true)
+            }
+            if (picacgCategories.isEmpty()) ensurePicacgCategories()
+            if (!picacgLoggedIn) return "PicACG 需要先登录：请到「设置」里填写账号"
+            status = "加载 PicACG 列表…"
+            loadRank()
+            return null
+        }
+
+        override suspend fun browse(page: Int, type: Int): SourcePage {
+            val client = picacg ?: throw SourceException("PicACG 尚未初始化，请到设置里登录")
+            if (!picacgLoggedIn) throw SourceException("PicACG 需要先登录：请到「设置」里填写账号")
+            val comics = runCatching {
+                client.browse(page = page, sort = "dd", category = picacgCategory.ifBlank { null })
+            }.getOrElse {
+                throw SourceException("PicACG 浏览失败：${it.message ?: it::class.simpleName}（可在设置里点「测试连接」查看详情）")
+            }
+            val mapped = comics.map(::toPicacgManga).distinctBy { it.id }
+            return SourcePage(mapped, comics.isNotEmpty())
+        }
+
+        override suspend fun search(keyword: String, page: Int): SourcePage {
+            if (keyword.isBlank()) return SourcePage(emptyList(), false)
+            val client = picacg ?: throw SourceException("PicACG 尚未初始化，请到设置里登录")
+            if (!picacgLoggedIn) throw SourceException("PicACG 需要先登录：请到「设置」里填写账号")
+            val comics = runCatching { client.search(keyword, page) }.getOrElse {
+                throw SourceException("PicACG 搜索失败：${it.message ?: it::class.simpleName}")
+            }
+            val mapped = comics.map(::toPicacgManga).distinctBy { it.id }
+            return SourcePage(mapped, comics.isNotEmpty())
+        }
+
+        override suspend fun detail(manga: Manga, requireChapters: Boolean): Manga? {
+            val client = picacg ?: return null
+            val comic = runCatching { client.detail(manga.id) }.getOrNull() ?: return null
+            if (requireChapters && comic.episodes.isEmpty()) return null
+            comic.episodes.forEach { ep -> picacgChapterIndex[ep.id] = comic.id to ep.order }
+            return toPicacgManga(comic).copy(
+                chapterList = normalizedChapters(applyChapterOverrides(manga.id, comic.episodes.map { ep ->
+                    Chapter(id = ep.id, name = ep.title, sort = ep.order)
+                })),
+            )
+        }
+
+        override suspend fun chapters(mangaId: String): List<Chapter> {
+            val client = picacg ?: return emptyList()
+            return runCatching { client.detail(mangaId) }.getOrNull()
+                ?.episodes
+                ?.map { ep ->
+                    picacgChapterIndex[ep.id] = mangaId to ep.order
+                    Chapter(id = ep.id, name = ep.title, sort = ep.order)
+                }
+                .orEmpty()
+        }
+
+        override suspend fun pages(manga: Manga, chapter: Chapter): SourceChapterPages {
+            val client = picacg ?: return SourceChapterPages(emptyList())
+            val target = resolvePicacgChapter(manga.id, chapter.id)
+                ?: throw SourceException("找不到该章节对应的序号，无法取图")
+            val urls = runCatching { client.pages(target.first, target.second) }.getOrDefault(emptyList())
+            readerImageHosts = listOf(link.picacgImageHost) + link.picacgImageCandidates
+            return SourceChapterPages(urls)
+        }
+    }
+
+    /** 本地漫画：一次给全，不联网。 */
+    private inner class LocalSourceApi : SourceApi {
+        override val id = ContentSource.LOCAL
+
+        override val supportsDownload: Boolean get() = false
+
+        override suspend fun connect(config: com.zycomic.app.net.RemoteRouteConfig): String? {
+            rescanLocal()
+            booted = true
+            return if (localRoot.isBlank()) "还没有选择本地目录：请到「设置」里选择漫画文件夹" else null
+        }
+
+        override suspend fun refreshOffline(): Boolean {
+            rescanLocal()
+            return true
+        }
+
+        override suspend fun browse(page: Int, type: Int): SourcePage {
+            if (localItems.isEmpty()) rescanLocal()
+            val hint = if (localRoot.isBlank()) "还没有选择本地目录：请到「设置」里选择漫画文件夹" else null
+            return SourcePage(localItems, false, hint)
+        }
+
+        override suspend fun search(keyword: String, page: Int): SourcePage {
+            if (keyword.isBlank()) return SourcePage(emptyList(), false)
+            return SourcePage(localItems.filter { it.name.contains(keyword, ignoreCase = true) }, false)
+        }
+
+        override suspend fun detail(manga: Manga, requireChapters: Boolean): Manga? =
+            localItems.firstOrNull { it.id == manga.id }?.copy(chapterList = localChapters(manga.id))
+
+        override suspend fun chapters(mangaId: String): List<Chapter> = localChapters(mangaId)
+
+        override suspend fun pages(manga: Manga, chapter: Chapter): SourceChapterPages {
+            readerImageHosts = emptyList()
+            return SourceChapterPages(localPages(manga.id))
+        }
+    }
+
+    /** JVM 插件源（把 keiyoushi 扩展包一层）。 */
+    private inner class PluginSourceApi : SourceApi {
+        override val id = ContentSource.PLUGIN
+
+        override suspend fun connect(config: com.zycomic.app.net.RemoteRouteConfig): String? {
+            if (plugins.isEmpty()) reloadPlugins()
+            if (activePlugin == null) {
+                booted = true
+                return "没有可用的插件源：把 jar 放进插件目录后到设置里重新加载"
+            }
+            booted = true
+            loadRank()
+            return null
+        }
+
+        override suspend fun refreshOffline(): Boolean {
+            reloadPlugins()
+            resetListState()
+            loadRank()
+            return true
+        }
+
+        private fun plugin(): com.zycomic.app.plugin.DesktopSource =
+            activePlugin ?: throw SourceException("没有可用的插件源：把 jar 放进插件目录后到设置里重新加载")
+
+        override suspend fun browse(page: Int, type: Int): SourcePage {
+            val plugin = plugin()
+            val items = runCatching { plugin.browse(page) }.getOrElse {
+                throw SourceException(
+                    "插件浏览失败：${it.message ?: it::class.simpleName}" +
+                        "（该源服务器可能被屏蔽，可到 设置 → 网络 配置代理后重试）",
+                )
+            }
+            return SourcePage(items.map(::toPluginManga).distinctBy { it.id }, items.isNotEmpty())
+        }
+
+        override suspend fun search(keyword: String, page: Int): SourcePage {
+            if (keyword.isBlank()) return SourcePage(emptyList(), false)
+            val plugin = plugin()
+            val items = runCatching { plugin.search(keyword, page) }.getOrDefault(emptyList())
+            return SourcePage(items.map(::toPluginManga).distinctBy { it.id }, false)
+        }
+
+        override suspend fun detail(manga: Manga, requireChapters: Boolean): Manga? {
+            val plugin = activePlugin ?: return null
+            val found = runCatching { plugin.detail(manga.id) }.getOrNull() ?: return null
+            val chapters = runCatching { plugin.chapters(manga.id) }.getOrDefault(emptyList())
+            return toPluginManga(found).copy(
+                chapterList = normalizedChapters(applyChapterOverrides(manga.id, chapters.map {
+                    Chapter(id = it.id, name = it.name, sort = it.order)
+                })),
+            )
+        }
+
+        override suspend fun chapters(mangaId: String): List<Chapter> {
+            val plugin = activePlugin ?: return emptyList()
+            return runCatching { plugin.chapters(mangaId) }
+                .getOrDefault(emptyList())
+                .map { Chapter(id = it.id, name = it.name, sort = it.order) }
+        }
+
+        override suspend fun pages(manga: Manga, chapter: Chapter): SourceChapterPages {
+            val plugin = plugin()
+            val outcome = runCatching { plugin.pages(chapter.id) }
+            val urls = outcome.getOrDefault(emptyList())
+            if (urls.isEmpty()) {
+                val detail = outcome.exceptionOrNull()?.let { "${it::class.simpleName}: ${it.message}" }
+                throw SourceException(
+                    if (detail != null) {
+                        "插件取图失败（${plugin.name}）：$detail"
+                    } else {
+                        "插件返回 0 张图片（${plugin.name}）：该章节可能是 VIP/付费章节，或插件需要登录"
+                    },
+                )
+            }
+            return SourceChapterPages(urls)
+        }
+    }
+
+    // ==================== 列表 ====================
+
+    /**
+     * 加载浏览页一页。
+     *
+     * 不再按源分支：所有源都通过 [SourceApi.browse] 给出一页结果，
+     * 这里只负责翻页状态、loading 与错误提示。
+     *
+     * @param type 0 人气 / 1 新番 / 2 完结（仅漫蛙排行榜使用）
+     * @param loadMore 追加下一页而不是重载
+     */
+    suspend fun loadRank(type: Int = 0, loadMore: Boolean = false) {
+        // 浏览列表永远属于「当前源」：全局搜索留下的来源覆盖在这里必须失效
+        clearOverrideSource()
+        val api = currentSourceApi
         if (loadMore) loadingMore = true else busy = true
         error = null
         try {
             val page = if (loadMore) rankPage + 1 else 1
-            runCatching { manwaCall { it.rank(type, page) } }
-                .onSuccess { response ->
-                    val list = response.data?.list.orEmpty()
-                    rank = if (loadMore) {
-                        (rank + list).distinctBy { it.id }
-                    } else {
-                        list.distinctBy { it.id }
-                    }
-                    rankPage = page
-                    rankHasMore = list.isNotEmpty()
-                }
-                .onFailure { if (it !is kotlinx.coroutines.CancellationException) error = "排行榜加载失败：${it.message ?: it::class.simpleName}" }
+            val result = api.browse(page, type)
+            rank = if (loadMore) {
+                (rank + result.items).distinctBy { it.id }
+            } else {
+                result.items.distinctBy { it.id }
+            }
+            rankPage = page
+            rankHasMore = result.hasMore
+            result.error?.takeIf { it.isNotBlank() }?.let { error = it }
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            error = e.message ?: "加载失败：${e::class.simpleName}"
         } finally {
             busy = false
             loadingMore = false
         }
     }
-
-    /**
-     * 按作者名搜索作品（详情页点作者时调用）。
-     *
-     * 复用普通搜索：会切到搜索页并按当前源查询，返回键可以退回详情页。
-     */
     /**
      * 按作者搜索：跨源（漫蛙/JM/哔咔）查这个作者名。
      *
@@ -3112,61 +3047,62 @@ class AppState(
         globalSearch(keyword, author = keyword)
     }
 
+    /**
+     * 搜索一页。
+     *
+     * 不再按源分支：所有源都通过 [SourceApi.search] 返回一页结果，
+     * 这里统一处理历史、翻页、空结果提示与页面跳转。
+     */
     suspend fun search(keyword: String, loadMore: Boolean = false) {
+        clearOverrideSource()
         if (keyword.isNotBlank() && !loadMore) {
             recordSearchHistory(keyword)
             searchBoxText = keyword
+            // 新词沿用旧筛选会直接得到 0 条，多选也是上一批结果里的 id
+            searchEndFilter = ""
+            searchSort = SearchSort.DEFAULT
+            browseSelection = emptySet()
         }
-        if (source == ContentSource.JM) {
-            jmSearch(keyword, loadMore)
-            return
-        }
-        if (source == ContentSource.PICACG) {
-            picacgSearch(keyword, loadMore)
-            return
-        }
-        if (source == ContentSource.PLUGIN) {
-            val plugin = activePlugin ?: return
-            results = runCatching { plugin.search(keyword, 1).map(::toPluginManga) }.getOrDefault(emptyList())
-            lastKeyword = keyword
-            searchHasMore = false
-            if (screen !is Screen.Search) go(Screen.Search)
-            return
-        }
-        if (source == ContentSource.LOCAL) {
-            results = localItems.filter { it.name.contains(keyword, ignoreCase = true) }
-            lastKeyword = keyword
-            searchHasMore = false
-            if (screen !is Screen.Search) go(Screen.Search)
-            return
-        }
-        val session = session ?: return
         if (keyword.isBlank()) return
+        val api = currentSourceApi
         if (loadMore) loadingMore = true else busy = true
         error = null
         try {
             val page = if (loadMore) searchPage + 1 else 1
-            runCatching { manwaCall { it.search(keyword, page) } }
-                .onSuccess { response ->
-                    val list = response.data?.list.orEmpty()
-                    results = if (loadMore) {
-                        (results + list).distinctBy { it.id }
-                    } else {
-                        list.distinctBy { it.id }
-                    }
-                    lastKeyword = keyword
-                    searchPage = page
-                    searchHasMore = list.isNotEmpty()
-                    if (list.isEmpty() && page == 1) {
-                        error = "「$keyword」在漫蛙没有结果，试试顶栏的「全局」"
-                    }
-                    if (screen !is Screen.Search) go(Screen.Search)
-                }
-                .onFailure { if (it !is kotlinx.coroutines.CancellationException) error = "搜索失败：${it.message ?: it::class.simpleName}" }
+            val result = api.search(keyword, page)
+            results = if (loadMore) {
+                (results + result.items).distinctBy { it.id }
+            } else {
+                result.items.distinctBy { it.id }
+            }
+            lastKeyword = keyword
+            searchPage = page
+            searchHasMore = result.hasMore
+            result.error?.takeIf { it.isNotBlank() }?.let { error = it }
+            if (screen !is Screen.Search) go(Screen.Search)
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            error = e.message ?: "搜索失败：${e::class.simpleName}"
         } finally {
             busy = false
             loadingMore = false
         }
+    }
+
+    /** 测试用：直接注入搜索结果，避免联网。 */
+    internal fun setSearchResultsForTest(
+        items: List<Manga>,
+        hasMore: Boolean = false,
+        keyword: String = "测试",
+        loadingMore: Boolean = false,
+    ) {
+        results = items
+        searchHasMore = hasMore
+        lastKeyword = keyword
+        this.loadingMore = loadingMore
+        if (screen != Screen.Search) root(Screen.Search)
+        pruneBrowseSelectionToVisible()
     }
 
     /**
@@ -3192,42 +3128,6 @@ class AppState(
             if (alt.isNotEmpty()) return alt
         }
         return emptyList()
-    }
-
-    /** JM 搜索：把 [JmListItem] 映射成统一的 [Manga]。 */
-    private suspend fun jmSearch(keyword: String, loadMore: Boolean) {
-        if (!requireClient()) return
-        val client = jm ?: return
-        if (keyword.isBlank()) return
-        if (loadMore) loadingMore = true else busy = true
-        error = null
-        try {
-            val page = if (loadMore) searchPage + 1 else 1
-            runCatching { jmSearchWithFallback(client, keyword, page) }
-                .onSuccess { items ->
-                    val mapped = items.map { item ->
-                        Manga(
-                            id = item.id,
-                            name = item.name,
-                            author = item.author,
-                            picx = client.coverUrl(item.id),
-                        )
-                    }
-                    results = if (loadMore) {
-                        (results + mapped).distinctBy { it.id }
-                    } else {
-                        mapped.distinctBy { it.id }
-                    }
-                    lastKeyword = keyword
-                    searchPage = page
-                    searchHasMore = items.isNotEmpty()
-                    if (screen !is Screen.Search) go(Screen.Search)
-                }
-                .onFailure { if (it !is kotlinx.coroutines.CancellationException) error = "JM 搜索失败：${it.message ?: it::class.simpleName}" }
-        } finally {
-            busy = false
-            loadingMore = false
-        }
     }
 
     /** 本次会话选中的漫蛙图源域名。 */
@@ -3269,7 +3169,7 @@ class AppState(
         val value = path.trim()
         if (value.isEmpty()) return ""
         if (value.startsWith("http://") || value.startsWith("https://")) return value
-        return "https://$picacgImageHost/static/${value.trimStart('/').removePrefix("static/")}"
+        return "https://$link.picacgImageHost/static/${value.trimStart('/').removePrefix("static/")}"
     }
 
     private fun toPicacgManga(comic: PicacgComic): Manga = Manga(
@@ -3285,7 +3185,10 @@ class AppState(
     )
 
     /** PicACG 登录：成功后保存 token 与账号，并重新引导。 */
-    private val secretKey: ByteArray by lazy { SecretStore.loadOrCreateKey() }
+    // 注意：init 里就会读 token，比这里的字段初始化更早，所以不能用 lazy 委托
+    private var cachedSecretKey: ByteArray? = null
+    private val secretKey: ByteArray
+        get() = cachedSecretKey ?: secretKeyProvider().also { cachedSecretKey = it }
 
     /** 保存（或清除）PicACG 密码；null 表示清除。 */
     private fun savePicacgPassword(plain: String?) {
@@ -3307,6 +3210,385 @@ class AppState(
 
     /** 是否已保存密码（界面用来决定"自动登录"能不能开）。 */
     val hasStoredPicacgPassword: Boolean get() = storedPicacgPassword() != null
+
+    // ==================== 漫蛙账号 ====================
+
+    /** 启动时恢复漫蛙登录态（cookie + 缓存的用户资料 + 上次签到记录）。 */
+    private fun restoreManwaAccount() {
+        restoreManwaCookies()
+        manwaUser = runCatching {
+            store.getState(KEY_MANWA_USER)?.takeIf { it.isNotBlank() }?.let {
+                com.zycomic.app.novel.NovelRuleJson.decodeFromString<ManwaUser>(it)
+            }
+        }.getOrNull()
+        manwaWelfare = runCatching {
+            store.getState(KEY_MANWA_WELFARE)?.takeIf { it.isNotBlank() }?.let {
+                com.zycomic.app.novel.NovelRuleJson.decodeFromString<ManwaWelfareData>(it)
+            }
+        }.getOrNull()
+        manwaSignDate = runCatching { store.getState(KEY_MANWA_SIGN_DATE) }.getOrNull().orEmpty()
+    }
+
+    private fun persistManwaWelfare() {
+        runCatching {
+            val data = manwaWelfare
+            if (data == null) {
+                store.putState(KEY_MANWA_WELFARE, "")
+            } else {
+                store.putState(KEY_MANWA_WELFARE, com.zycomic.app.novel.NovelRuleJson.encodeToString(data))
+            }
+            store.putState(KEY_MANWA_SIGN_DATE, manwaSignDate)
+        }
+    }
+
+    private fun todayIso(): String = java.time.LocalDate.now().toString()
+
+    private fun persistManwaUser() {
+        runCatching {
+            if (manwaUser == null) {
+                store.putState(KEY_MANWA_USER, "")
+            } else {
+                store.putState(KEY_MANWA_USER, com.zycomic.app.novel.NovelRuleJson.encodeToString(manwaUser!!))
+            }
+        }
+    }
+
+    /**
+     * 登录漫蛙。
+     *
+     * 站点会话靠 cookie（登录后服务端下发 `uid`），所以成功后立刻拉一次 `/users/info` 确认身份，
+     * 并把资料缓存到本地——下次启动先显示登录态，再由 [refreshManwaUser] 后台校验。
+     */
+    suspend fun loginManwa(username: String, password: String): String? {
+        val user = username.trim()
+        if (user.isBlank() || password.isEmpty()) return "请填写账号和密码"
+        if (manwaAccountBusy) return "正在处理，请稍候"
+        manwaAccountBusy = true
+        error = null
+        status = "登录漫蛙…"
+        try {
+            if (!ensureManwaSession()) return "漫蛙线路不可用，请先到「线路与测速」重新测速"
+            val logged = runCatching {
+                manwaCall { api ->
+                    val account = api.login(user, password)
+                    // 登录成功后 cookie 已写入 jar，再确认一次身份
+                    val info = api.userInfo()
+                    info ?: account
+                }
+            }.getOrElse { e ->
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                return "登录失败：${e.message ?: e::class.simpleName}"
+            }
+            if (logged.uid.isBlank()) return "登录成功但没拿到账号信息，请稍后重试"
+            manwaUser = logged
+            persistManwaUser()
+            showNotice("已登录漫蛙：${logged.displayName}")
+            // 登录顺手补签当天（站点没有单独的签到入口）
+            if (!manwaSignedToday) backgroundScope.launch { runCatching { signInManwa(quiet = true) } }
+            return null
+        } finally {
+            manwaAccountBusy = false
+            status = ""
+        }
+    }
+
+    /** 退出漫蛙登录：先让服务端清会话，再清本地 cookie 与资料。 */
+    suspend fun logoutManwa() {
+        if (manwaAccountBusy) return
+        manwaAccountBusy = true
+        try {
+            runCatching { manwaCall { it.logout() } }
+            manwaCookies.clear()
+            runCatching { store.putState(KEY_MANWA_COOKIES, "") }
+            manwaUser = null
+            persistManwaUser()
+            // 签到记录属于上一个账号，别留给下一个
+            manwaWelfare = null
+            manwaSignDate = ""
+            persistManwaWelfare()
+            showNotice("已退出漫蛙登录")
+        } finally {
+            manwaAccountBusy = false
+        }
+    }
+
+    // ==================== 漫蛙收藏同步 ====================
+
+    /** 收藏同步进度/结果（设置页显示）。 */
+    var manwaSyncResult by mutableStateOf("")
+        private set
+
+    var manwaSyncing by mutableStateOf(false)
+        private set
+
+    /**
+     * 把站点收藏导入本地书架。
+     *
+     * 只做「拉回来」，不删除本地已有条目：站点是权威列表，本地可能还有别处来源的书。
+     * 已存在（同 mangaId）的跳过，所以可以反复点。
+     *
+     * @return 新增数量；出错返回 -1（原因写在 [manwaSyncResult]）
+     */
+    suspend fun importManwaFavorites(maxPages: Int = 3): Int {
+        if (!manwaLoggedIn) {
+            manwaSyncResult = "请先登录漫蛙账号"
+            return -1
+        }
+        if (manwaSyncing) return 0
+        manwaSyncing = true
+        manwaSyncResult = "正在同步收藏…"
+        try {
+            if (!ensureManwaSession()) {
+                manwaSyncResult = "漫蛙线路不可用，请先到「线路与测速」重新测速"
+                return -1
+            }
+            var added = 0
+            var scanned = 0
+            for (page in 1..maxPages) {
+                val rows = runCatching { manwaCall { it.favorites(page) } }.getOrElse { e ->
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    manwaSyncResult = "同步失败：${e.message ?: e::class.simpleName}"
+                    return -1
+                }
+                if (rows.isEmpty()) break
+                rows.forEach { row ->
+                    if (row.bookId.isBlank()) return@forEach
+                    scanned++
+                    if (isOnShelf(row.bookId)) return@forEach
+                    store.addToShelf(
+                        com.zycomic.app.storage.ShelfItem(
+                            mangaId = row.bookId,
+                            title = row.bookName,
+                            coverUrl = row.bookImg,
+                            source = sourceTag(ContentSource.MANWA),
+                            knownChapters = 0,
+                        ),
+                    )
+                    added++
+                }
+                if (rows.size < 20) break
+            }
+            refreshLibrary()
+            manwaSyncResult = if (added == 0) {
+                "站点收藏 $scanned 部，本地书架已全部包含"
+            } else {
+                "已导入 $added 部（站点收藏共 $scanned 部）"
+            }
+            showNotice(manwaSyncResult)
+            return added
+        } finally {
+            manwaSyncing = false
+        }
+    }
+
+    /**
+     * 把本地书架上的漫蛙漫画同步成站点收藏（单向 add）。
+     *
+     * 用于「桌面加的书也想在手机上看」；失败逐条收集，不中断整体。
+     */
+    suspend fun pushManwaFavorites(): Int {
+        if (!manwaLoggedIn) {
+            manwaSyncResult = "请先登录漫蛙账号"
+            return -1
+        }
+        if (manwaSyncing) return 0
+        manwaSyncing = true
+        manwaSyncResult = "正在上传书架…"
+        try {
+            if (!ensureManwaSession()) {
+                manwaSyncResult = "漫蛙线路不可用，请先到「线路与测速」重新测速"
+                return -1
+            }
+            val targets = shelfItems.filter { it.source.startsWith("manwa", ignoreCase = true) }
+            var ok = 0
+            var fail = 0
+            targets.forEach { item ->
+                val result = runCatching { manwaCall { it.setFavorite(item.mangaId, add = true) } }
+                if (result.isSuccess) ok++ else fail++
+            }
+            manwaSyncResult = buildString {
+                append("已上传 $ok 部到站点收藏")
+                if (fail > 0) append("，失败 $fail 部")
+            }
+            showNotice(manwaSyncResult)
+            return ok
+        } finally {
+            manwaSyncing = false
+        }
+    }
+
+    /**
+     * 签到（漫蛙的签到就是调一次 `api/users/welfare`）。
+     *
+     * @param quiet true = 不弹提示（启动时自动签到用）
+     * @return true = 签到成功
+     */
+    suspend fun signInManwa(quiet: Boolean = false): Boolean {
+        if (!manwaLoggedIn) {
+            if (!quiet) manwaSyncResult = "请先登录漫蛙账号"
+            return false
+        }
+        if (manwaSigning) return false
+        manwaSigning = true
+        if (!quiet) manwaSyncResult = "正在签到…"
+        try {
+            if (!ensureManwaSession()) {
+                if (!quiet) manwaSyncResult = "漫蛙线路不可用，请先到「线路与测速」重新测速"
+                return false
+            }
+            val data = runCatching { manwaCall { it.welfare() } }.getOrElse { e ->
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (!quiet) manwaSyncResult = "签到失败：${e.message ?: e::class.simpleName}"
+                return false
+            }
+            manwaWelfare = data
+            manwaSignDate = todayIso()
+            persistManwaWelfare()
+            // 积分以签到返回为准，顺带把账号卡片上的数字刷新掉
+            if (data.point > 0) {
+                manwaUser = manwaUser?.copy(point = data.point)
+                persistManwaUser()
+            }
+            val message = "签到成功：积分 ${data.point} · 连续 ${data.consecutiveSign} 天"
+            manwaSyncResult = message
+            if (!quiet) showNotice(message)
+            return true
+        } finally {
+            manwaSigning = false
+        }
+    }
+
+    /** 启动时若今天还没签到，就在后台静默补签一次（失败不影响使用）。 */
+    private fun maybeAutoSignIn() {
+        if (!manwaLoggedIn || manwaSignedToday) return
+        backgroundScope.launch {
+            kotlinx.coroutines.delay(3_000)
+            runCatching { signInManwa(quiet = true) }
+        }
+    }
+
+    /**
+     * 把站点阅读历史导入本地"继续阅读"。
+     *
+     * 本地已有记录（哪怕只是打开过详情页）一律不覆盖——本地进度更准；
+     * 导入的条目没有章节 id / 页码，点开先到详情页选章节。
+     *
+     * @return 新增数量；出错返回 -1（原因写在 [manwaSyncResult]）
+     */
+    suspend fun importManwaHistory(maxPages: Int = 3): Int {
+        if (!manwaLoggedIn) {
+            manwaSyncResult = "请先登录漫蛙账号"
+            return -1
+        }
+        if (manwaSyncing) return 0
+        manwaSyncing = true
+        manwaSyncResult = "正在同步历史…"
+        try {
+            if (!ensureManwaSession()) {
+                manwaSyncResult = "漫蛙线路不可用，请先到「线路与测速」重新测速"
+                return -1
+            }
+            var added = 0
+            var scanned = 0
+            for (page in 1..maxPages) {
+                val rows = runCatching { manwaCall { it.history(page) } }.getOrElse { e ->
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    manwaSyncResult = "同步失败：${e.message ?: e::class.simpleName}"
+                    return -1
+                }
+                if (rows.isEmpty()) break
+                rows.forEach { row ->
+                    if (row.bookId.isBlank()) return@forEach
+                    scanned++
+                    if (store.get(row.bookId) != null) return@forEach
+                    runCatching {
+                        store.recordProgress(
+                            mangaId = row.bookId,
+                            title = row.bookName,
+                            coverUrl = row.bookImg,
+                            chapterId = "",
+                            chapterName = row.chapterName,
+                            page = 0,
+                            total = 0,
+                            source = sourceTag(ContentSource.MANWA),
+                        )
+                    }.onSuccess { added++ }
+                }
+                if (rows.size < 20) break
+            }
+            refreshLibrary()
+            manwaSyncResult = if (added == 0) {
+                "站点历史 $scanned 条，本地都已存在"
+            } else {
+                "已导入 $added 条历史（站点共 $scanned 条）"
+            }
+            showNotice(manwaSyncResult)
+            return added
+        } finally {
+            manwaSyncing = false
+        }
+    }
+
+    /**
+     * 校验当前会话是否还有效（设置页「刷新账号」用）。
+     *
+     * @return true = 已登录且服务端认可
+     */
+    suspend fun refreshManwaUser(): Boolean {
+        if (!manwaLoggedIn) {
+            showNotice("还没有登录漫蛙")
+            return false
+        }
+        manwaAccountBusy = true
+        try {
+            val fresh = runCatching { manwaCall { it.userInfo() } }.getOrNull()
+            return if (fresh != null && fresh.uid.isNotBlank()) {
+                manwaUser = fresh
+                persistManwaUser()
+                showNotice("账号状态正常：${fresh.displayName}")
+                true
+            } else {
+                // 会话失效：清掉本地登录态，避免界面一直显示"已登录"
+                manwaCookies.clear()
+                runCatching { store.putState(KEY_MANWA_COOKIES, "") }
+                manwaUser = null
+                persistManwaUser()
+                manwaWelfare = null
+                manwaSignDate = ""
+                persistManwaWelfare()
+                showNotice("登录已过期，请重新登录")
+                false
+            }
+        } finally {
+            manwaAccountBusy = false
+        }
+    }
+
+    /**
+     * 保存（或清除）PicACG token：与密码一样用 AES-GCM 加密落盘。
+     *
+     * 之前 token 明文存在 `app_state.picacg_token`，用任何 SQLite 工具打开库就能拿走登录态。
+     */
+    private fun savePicacgToken(token: String?) {
+        runCatching {
+            if (token.isNullOrBlank()) {
+                store.putState(KEY_PICACG_TOKEN, "")
+            } else {
+                store.putState(KEY_PICACG_TOKEN, SecretStore.encrypt(token, secretKey))
+            }
+        }
+    }
+
+    /** 取出已保存的 token；老版本明文值会自动加密迁移。 */
+    private fun storedPicacgToken(): String? {
+        val raw = runCatching { store.getState(KEY_PICACG_TOKEN) }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: return null
+        val decrypted = SecretStore.decrypt(raw, secretKey)
+        if (decrypted != null) return decrypted
+        // 解密失败说明是旧版明文 token：按明文用，并顺手加密写回
+        runCatching { savePicacgToken(raw) }
+        return raw
+    }
 
     fun switchRememberPicacgPassword(remember: Boolean) {
         rememberPicacgPassword = remember
@@ -3341,37 +3623,38 @@ class AppState(
         if (email.isEmpty() || password.isNullOrEmpty()) return
 
         status = "自动登录 PicACG…"
-        for (host in PicacgHosts.API) {
-            val client = PicacgApi(baseUrl = { host }, token = { null }, imageHost = { picacgImageHost })
+        for (host in link.picacgLines) {
+            val client = PicacgApi(baseUrl = { host }, token = { null }, imageHost = { link.picacgImageHost })
             val token = runCatching { client.login(email, password) }.getOrNull() ?: continue
             picacgToken = token
-            runCatching { store.putState(KEY_PICACG_TOKEN, token) }
-            picacg = PicacgApi(baseUrl = { host }, token = { token }, imageHost = { picacgImageHost })
+
+            savePicacgToken(token)
+            picacg = PicacgApi(baseUrl = { host }, token = { token }, imageHost = { link.picacgImageHost })
             runCatching { store.putState(KEY_LAST_LINE3, host) }
             return
         }
         showNotice("PicACG 自动登录失败，请手动重新登录")
     }
-    /** 设置页的「测试连接」：把线路、登录态、首页请求各走一遍，把结果告诉用户。 */
-    /** 加载哔咔分类（懒加载，失败不影响浏览）。 */
-    suspend fun ensurePicacgCategories() {
-        if (picacgCategories.isNotEmpty()) return
-        val client = picacg ?: return
-        runCatching { client.categories() }
-            .onSuccess { list ->
-                picacgCategories = list
-                // 选中的分类如果已不存在就回到「全部」
-                if (picacgCategory.isNotBlank() && list.none { it.id == picacgCategory }) {
-                    picacgCategory = ""
-                }
+    /**
+     * 准备哔咔分类。
+     *
+     * 分类值是**主题标题**（见 [PicacgThemes]），不是 `/categories` 的 `_id`，
+     * 所以不需要联网；同时把历史遗留的 id 值清掉，避免一直显示「没有内容」。
+     */
+    fun ensurePicacgCategories() {
+        if (picacgCategories.isEmpty()) {
+            picacgCategories = PicacgThemes.titles.map {
+                com.zycomic.app.net.PicacgCategory(id = it, title = it)
             }
-            .onFailure { if (it !is kotlinx.coroutines.CancellationException) error = "PicACG 分类加载失败：${it.message ?: it::class.simpleName}" }
+        }
+        if (!PicacgThemes.isValid(picacgCategory)) picacgCategory = ""
     }
 
     /** 切换哔咔分类并重新加载。 */
     suspend fun selectPicacgCategory(id: String) {
         if (id == picacgCategory) return
         picacgCategory = id
+        syncActiveBrowseTab()
         reloadRank()
     }
 
@@ -3521,6 +3804,16 @@ class AppState(
     /** 刷新「已安装」标记（下载/删除后调用）。 */
     fun refreshInstalledExtensions() {
         installedExtensionKeys = com.zycomic.app.ext.ExtensionMarket.installedKeys(extensionsDir())
+        installedExtensionVersions = runCatching {
+            com.zycomic.app.ext.ExtensionMarket.installedFiles(extensionsDir())
+                .mapNotNull { file ->
+                    val name = file.fileName.toString()
+                    val key = com.zycomic.app.ext.ExtensionMarket.installedKey(name) ?: return@mapNotNull null
+                    val version = com.zycomic.app.ext.ExtensionMarket.installedVersion(name) ?: return@mapNotNull null
+                    key to version
+                }
+                .toMap()
+        }.getOrDefault(emptyMap())
     }
 
     /** 拉取扩展索引；已拉过就直接刷新本地已装状态。 */
@@ -3620,7 +3913,7 @@ class AppState(
             if (picacg == null) ensurePicacgClient()
             val client = picacg
             if (client == null) {
-                picacgTestResult = "所有线路都连不上（已尝试 ${PicacgHosts.API.size} 条）"
+                picacgTestResult = "所有线路都连不上（已尝试 ${link.picacgLines.size} 条）"
                 return
             }
             val host = (picacgHost ?: line).orEmpty().removePrefix("https://").removePrefix("http://")
@@ -3653,10 +3946,8 @@ class AppState(
             val token = client.login(email.trim(), password)
             picacgToken = token
             picacgEmail = email.trim()
-            runCatching {
-                store.putState(KEY_PICACG_TOKEN, token)
-                store.putState(KEY_PICACG_EMAIL, email.trim())
-            }
+            savePicacgToken(token)
+            runCatching { store.putState(KEY_PICACG_EMAIL, email.trim()) }
             savePicacgPassword(if (rememberPicacgPassword) password else null)
             booted = false
             bootstrap()
@@ -3673,10 +3964,10 @@ class AppState(
         picacgToken = null
         picacgEmail = ""
         runCatching {
-            store.putState(KEY_PICACG_TOKEN, "")
+            savePicacgToken(null)
             store.putState(KEY_PICACG_EMAIL, "")
         }
-        if (source == ContentSource.PICACG) {
+        if (link.isActive(ContentSource.PICACG)) {
             rank = emptyList()
             error = "已退出 PicACG 登录"
         }
@@ -3685,6 +3976,7 @@ class AppState(
     suspend fun selectJmCategory(slug: String) {
         if (jmCategory == slug) return
         jmCategory = slug
+        syncActiveBrowseTab()
         rank = emptyList()
         rankPage = 0
         rankHasMore = true
@@ -3771,11 +4063,11 @@ class AppState(
                     }
                 }
                 lower.endsWith(".epub") -> {
-                    importEpub(raw)
+                    novel.importEpub(raw)
                     novels++
                 }
                 lower.endsWith(".txt") -> {
-                    importTxt(raw)
+                    novel.importTxt(raw)
                     novels++
                 }
                 lower.endsWith(".cbz") || lower.endsWith(".zip") || lower.endsWith(".cbr") -> {
@@ -3829,10 +4121,8 @@ class AppState(
                 text = "本地文件：${entry.path}",
             )
         }
-        if (source == ContentSource.LOCAL) {
-            rank = localItems
-            rankHasMore = false
-        }
+        rank = localItems
+        rankHasMore = false
     }
 
     private fun localCacheDir(): java.nio.file.Path {
@@ -3851,6 +4141,7 @@ class AppState(
     suspend fun selectManwaMode(mode: ManwaMode) {
         if (manwaMode == mode) return
         manwaMode = mode
+        syncActiveBrowseTab()
         reloadRank()
     }
 
@@ -3861,13 +4152,17 @@ class AppState(
         if (area != null && area != manwaArea) { manwaArea = area; changed = true }
         if (end != null && end != manwaEnd) { manwaEnd = end; changed = true }
         if (order != null && order != manwaOrder) { manwaOrder = order; changed = true }
-        if (changed) reloadRank()
+        if (changed) {
+            syncActiveBrowseTab()
+            reloadRank()
+        }
     }
 
     /** 切换一个标签（多选）。 */
     suspend fun toggleManwaTag(tag: String) {
         if (tag.isBlank()) return
         manwaTags = if (manwaTags.contains(tag)) manwaTags - tag else manwaTags + tag
+        syncActiveBrowseTab()
         reloadRank()
     }
 
@@ -3876,6 +4171,7 @@ class AppState(
         val next = tags.filter { it.isNotBlank() }.distinct()
         if (next == manwaTags) return
         manwaTags = next
+        syncActiveBrowseTab()
         reloadRank()
     }
 
@@ -3892,10 +4188,15 @@ class AppState(
     suspend fun openTag(label: String) {
         val tag = label.trim()
         if (tag.isEmpty()) return
-        when (activeSource()) {
+        val current = activeSource()
+        if (current.isNetworkSource() && !isSourceEnabled(current)) {
+            showNotice("${platformLabel(current)}已在启动设置中关闭，请先启用")
+            return
+        }
+        when (current) {
             ContentSource.MANWA -> openManwaTag(tag)
             ContentSource.JM -> {
-                if (source != ContentSource.JM) switchSource(ContentSource.JM)
+                if (!link.isActive(ContentSource.JM)) switchSource(ContentSource.JM)
                 val client = jm ?: return
                 val list = runCatching { jmSearchWithFallback(client, tag, 1, preferredType = "tag") }
                     .getOrNull().orEmpty()
@@ -3917,7 +4218,11 @@ class AppState(
     suspend fun openManwaTag(tag: String) {
         val name = tag.trim()
         if (name.isEmpty()) return
-        if (source != ContentSource.MANWA) {
+        if (!isSourceEnabled(ContentSource.MANWA)) {
+            showNotice("漫蛙已在启动设置中关闭，请先启用")
+            return
+        }
+        if (!link.isActive(ContentSource.MANWA)) {
             switchSource(ContentSource.MANWA)
         }
         manwaMode = ManwaMode.CLASSES
@@ -3943,6 +4248,7 @@ class AppState(
                 if (jmWeekId.isBlank()) jmWeekId = jmWeeks.firstOrNull()?.id.orEmpty()
             }
         }
+        syncActiveBrowseTab()
         reloadRank()
     }
 
@@ -3950,12 +4256,14 @@ class AppState(
     suspend fun selectJmOrder(order: String) {
         if (jmOrder == order) return
         jmOrder = order
+        syncActiveBrowseTab()
         reloadRank()
     }
     /** 切换连载的星期。 */
     suspend fun selectJmDay(day: Int) {
         if (jmDay == day.coerceIn(1, 7)) return
         jmDay = day.coerceIn(1, 7)
+        syncActiveBrowseTab()
         reloadRank()
     }
 
@@ -3963,6 +4271,7 @@ class AppState(
     suspend fun selectJmWeek(weekId: String) {
         if (jmWeekId == weekId) return
         jmWeekId = weekId
+        syncActiveBrowseTab()
         reloadRank()
     }
 
@@ -4033,6 +4342,10 @@ class AppState(
      */
     suspend fun searchForMigration(title: String, target: ContentSource) {
         if (target == ContentSource.LOCAL || target == ContentSource.PLUGIN) return
+        if (target.isNetworkSource() && !isSourceEnabled(target)) {
+            showNotice("${platformLabel(target)}已在启动设置中关闭，请先启用")
+            return
+        }
         // 目标源的客户端可能还没创建（比如这次没切到 JM），先按需初始化，
         // 否则搜索永远是 0 条结果，看起来像"换源没反应"。
         when (target) {
@@ -4143,7 +4456,7 @@ class AppState(
 
     /** 迁移后直接切到目标源并打开新条目，省去用户再点一次。 */
     suspend fun openMigrated(hit: SearchHit) {
-        if (source != hit.source) switchSource(hit.source)
+        if (!link.isActive(hit.source)) switchSource(hit.source)
         go(Screen.Detail(hit.manga))
     }
     /** 跨源搜索：并发查三个网络源 + 本地库，结果带来源标签。 */
@@ -4184,57 +4497,77 @@ class AppState(
 
         try {
             kotlinx.coroutines.coroutineScope {
-                launch {
-                    var count = 0
-                    if (session != null) {
-                        runCatching { session!!.call { it.search(query, 1) } }
-                            .getOrNull()?.data?.list?.take(30)?.forEach {
-                                count++
-                                hits += SearchHit(it, ContentSource.MANWA)
-                            }
-                    }
-                    notes["漫蛙"] = "漫蛙：$count 条"
+                if (!isSourceEnabled(ContentSource.MANWA)) {
+                    notes["漫蛙"] = "漫蛙：已关闭"
                     publish()
+                } else {
+                    launch {
+                        // 连接可能被「重新测速/刷新配置」清掉：先重连一次，否则一律显示 0 条
+                        if (session == null) {
+                            runCatching { ensureManwaSession() }
+                        }
+                        var count = 0
+                        val client = session
+                        if (client != null) {
+                            runCatching { client.call { it.search(query, 1) } }
+                                .getOrNull()?.data?.list?.take(30)?.forEach {
+                                    count++
+                                    hits += SearchHit(it, ContentSource.MANWA)
+                                }
+                        }
+                        notes["漫蛙"] = if (client == null) "漫蛙：未连接" else "漫蛙：$count 条"
+                        publish()
+                    }
                 }
-                launch {
-                    val ready = runCatching {
-                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensureJmClient() }
-                    }.getOrDefault(false)
-                    val client = jm
-                    if (client == null) {
-                        notes["JM"] = if (ready) "JM：已连接但没搜到" else "JM：线路不可用"
-                        publish()
-                        return@launch
-                    }
-                    val list = runCatching { jmSearchWithFallback(client, query, 1) }.getOrNull().orEmpty().take(30)
-                    list.forEach { item ->
-                        hits += SearchHit(
-                            Manga(id = item.id, name = item.name, author = item.author, picx = client.coverUrl(item.id)),
-                            ContentSource.JM,
-                        )
-                    }
-                    notes["JM"] = "JM：${list.size} 条"
+                if (!isSourceEnabled(ContentSource.JM)) {
+                    notes["JM"] = "JM：已关闭"
                     publish()
+                } else {
+                    launch {
+                        val ready = runCatching {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensureJmClient() }
+                        }.getOrDefault(false)
+                        val client = jm
+                        if (client == null) {
+                            notes["JM"] = if (ready) "JM：已连接但没搜到" else "JM：线路不可用"
+                            publish()
+                            return@launch
+                        }
+                        val list = runCatching { jmSearchWithFallback(client, query, 1) }.getOrNull().orEmpty().take(30)
+                        list.forEach { item ->
+                            hits += SearchHit(
+                                Manga(id = item.id, name = item.name, author = item.author, picx = client.coverUrl(item.id)),
+                                ContentSource.JM,
+                            )
+                        }
+                        notes["JM"] = "JM：${list.size} 条"
+                        publish()
+                    }
                 }
-                launch {
-                    if (!picacgLoggedIn) {
-                        notes["哔咔"] = "哔咔：未登录"
-                        publish()
-                        return@launch
-                    }
-                    val ready = runCatching {
-                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensurePicacgClient() }
-                    }.getOrDefault(false)
-                    val client = picacg
-                    if (client == null) {
-                        notes["哔咔"] = if (ready) "哔咔：已连接但没搜到" else "哔咔：线路不可用"
-                        publish()
-                        return@launch
-                    }
-                    val list = runCatching { client.search(query, 1) }.getOrNull().orEmpty().take(30)
-                    list.forEach { hits += SearchHit(toPicacgManga(it), ContentSource.PICACG) }
-                    notes["哔咔"] = "哔咔：${list.size} 条"
+                if (!isSourceEnabled(ContentSource.PICACG)) {
+                    notes["哔咔"] = "哔咔：已关闭"
                     publish()
+                } else {
+                    launch {
+                        if (!picacgLoggedIn) {
+                            notes["哔咔"] = "哔咔：未登录"
+                            publish()
+                            return@launch
+                        }
+                        val ready = runCatching {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensurePicacgClient() }
+                        }.getOrDefault(false)
+                        val client = picacg
+                        if (client == null) {
+                            notes["哔咔"] = if (ready) "哔咔：已连接但没搜到" else "哔咔：线路不可用"
+                            publish()
+                            return@launch
+                        }
+                        val list = runCatching { client.search(query, 1) }.getOrNull().orEmpty().take(30)
+                        list.forEach { hits += SearchHit(toPicacgManga(it), ContentSource.PICACG) }
+                        notes["哔咔"] = "哔咔：${list.size} 条"
+                        publish()
+                    }
                 }
                 launch {
                     // 已加载的插件源也一起搜（每个源限 10 条、15 秒超时，避免拖慢整体）
@@ -4274,19 +4607,52 @@ class AppState(
         }
     }
 
-    /** 打开一条全局搜索结果：切到它的来源再进详情。 */
-    fun openGlobalHit(hit: SearchHit) {
+    /**
+     * 打开一条全局搜索结果：切到它的来源再进详情。
+     *
+     * 之前只设了 `overrideSource` 就跳详情，但详情/章节都走 `currentSourceApi`（当时用的是
+     * 当前源），所以在 JM 里点漫蛙的结果会拿漫蛙的 id 去打 JM 接口——看起来就是「跳到了别的源」。
+     * 现在同时做三件事：设覆盖来源、把那个源连上、再进详情。
+     */
+    suspend fun openGlobalHit(hit: SearchHit) {
+        if (hit.source.isNetworkSource() && !isSourceEnabled(hit.source)) {
+            showNotice("${platformLabel(hit.source)}已在启动设置中关闭，请先启用")
+            return
+        }
         if (hit.source == ContentSource.PLUGIN && hit.pluginId.isNotBlank()) {
             activePluginId = hit.pluginId
             runCatching { store.putState(KEY_ACTIVE_PLUGIN, hit.pluginId) }
         }
         overrideSource = hit.source
+        if (!hasLiveClient(hit.source) && hit.source != ContentSource.PLUGIN) {
+            busy = true
+            status = "连接 ${platformLabel(hit.source)}…"
+            try {
+                if (!ensureSourceReady(hit.source)) {
+                    overrideSource = null
+                    error = "${platformLabel(hit.source)}线路不可用，暂时打不开这条结果"
+                    return
+                }
+            } finally {
+                busy = false
+                status = ""
+            }
+        }
         go(Screen.Detail(hit.manga))
     }
 
     /** 离开详情/阅读器回到列表时清除来源覆盖。 */
     fun clearOverrideSource() {
         overrideSource = null
+    }
+
+    /** 回到列表类页面（浏览/搜索/书架/历史/下载/设置）时，来源覆盖必须失效。 */
+    private fun isListScreen(target: Screen): Boolean = when (target) {
+        Screen.Browse, Screen.Search, Screen.GlobalResults, Screen.Shelf, Screen.History,
+        Screen.Downloads, Screen.Bookmarks, Screen.Settings, Screen.Extensions,
+        Screen.NovelBrowse, Screen.NovelShelf, Screen.NovelHistory, Screen.NovelCache,
+        -> true
+        else -> false
     }
     /** PicACG 搜索。 */
     private suspend fun picacgSearch(keyword: String, loadMore: Boolean) {
@@ -4319,50 +4685,46 @@ class AppState(
             loadingMore = false
         }
     }
-    /** 当前 JM 线路：正在用时是实际线路，否则是测速缓存。 */
-    val currentJmLine: String
-        get() = (if (source == ContentSource.JM) line else null) ?: planJm
-
-    /** 当前 PicACG 线路。 */
-    val currentPicacgLine: String
-        get() = (if (source == ContentSource.PICACG) line else null) ?: planPicacg
-
     /** 手动指定 JM 线路：写入缓存，若正在用 JM 就立刻生效。 */
-    suspend fun selectJmLine(target: String) {
-        val value = target.trim()
-        if (value.isEmpty()) return
-        planJm = value
-        runCatching { store.putState(KEY_PLAN_JM, value) }
-        if (source == ContentSource.JM) {
-            jmImageHost = jmImageHost.ifBlank {
-                runCatching { RouteConfigLoader.load().sources2.firstOrNull() }.getOrNull().orEmpty()
-            }
-            line = value
-            jm = JmApi({ value }, { jmImageHost })
-            booted = true
-            loadRank()
-        }
-        showNotice("JM 线路已切换：${value.removePrefix("https://")}")
-    }
+    suspend fun selectJmLine(target: String) = selectLine(ContentSource.JM, target)
 
     /** 手动指定 PicACG 线路。 */
-    suspend fun selectPicacgLine(target: String) {
-        val value = target.trim()
+    suspend fun selectPicacgLine(target: String) = selectLine(ContentSource.PICACG, target)
+
+    /**
+     * 手动指定某条线路。
+     *
+     * JM / 哔咔的「写缓存 + 正在用时立刻重建客户端」逻辑本来一模一样，合并成一处，
+     * 新增平台只需要在这里加一个分支。
+     */
+    private suspend fun selectLine(target: ContentSource, raw: String) {
+        val value = raw.trim()
         if (value.isEmpty()) return
-        planPicacg = value
-        runCatching { store.putState(KEY_PLAN_PICACG, value) }
-        if (source == ContentSource.PICACG) {
-            line = value
-            picacgHost = value
-            picacg = PicacgApi(
-                baseUrl = { value },
-                token = { picacgToken },
-                imageHost = { picacgImageHost },
-            )
+        link.setPlan(target, value)
+        if (link.selected == target) {
+            when (target) {
+                ContentSource.JM -> {
+                    jmImageHost = jmImageHost.ifBlank {
+                        runCatching { RouteConfigLoader.load().sources2.firstOrNull() }.getOrNull().orEmpty()
+                    }
+                    line = value
+                    jm = JmApi({ value }, { jmImageHost })
+                }
+                ContentSource.PICACG -> {
+                    line = value
+                    picacgHost = value
+                    picacg = PicacgApi(
+                        baseUrl = { value },
+                        token = { picacgToken },
+                        imageHost = { link.picacgImageHost },
+                    )
+                }
+                else -> return
+            }
             booted = true
             loadRank()
         }
-        showNotice("哔咔线路已切换：${value.removePrefix("https://")}")
+        showNotice("${platformLabel(target)}线路已切换：${value.removePrefix("https://")}")
     }
     /**
      * 从全局搜索跳到某个源的完整搜索结果。
@@ -4371,15 +4733,29 @@ class AppState(
      */
     suspend fun openSourceSearch(target: ContentSource, keyword: String) {
         if (keyword.isBlank()) return
+        if (target.isNetworkSource() && !isSourceEnabled(target)) {
+            showNotice("${platformLabel(target)}已在启动设置中关闭，请先启用")
+            return
+        }
         searchBoxText = keyword
-        if (target != source) switchSource(target)
+        if (!link.isActive(target)) switchSource(target)
         search(keyword)
     }
     /** 切换内容源：清空当前列表并按新源重新引导。 */
     suspend fun switchSource(target: ContentSource) {
-        if (target == source) {
+        clearOverrideSource()
+        if (target.isNetworkSource() && !isSourceEnabled(target)) {
+            showNotice("${platformLabel(target)}已在启动设置中关闭，请先启用")
+            return
+        }
+        if (link.isActive(target)) {
             if (!booted) bootstrap()
             return
+        }
+        // 手动用源切换条切源时，退回到“无标签页”状态，避免 Tab 高亮和内容对不上
+        if (activeBrowseTabId != null) {
+            syncActiveBrowseTab()
+            activeBrowseTabId = null
         }
         source = target
         runCatching {
@@ -4394,19 +4770,414 @@ class AppState(
                 },
             )
         }
+        // 切源只重置列表，保留已建立的连接：每次切源都清客户端会重新握手/测速，非常慢
+        resetListState()
+        line = when (target) {
+            ContentSource.MANWA -> link.planManwa.takeIf { it.isNotBlank() } ?: line
+            ContentSource.JM -> link.planJm.takeIf { it.isNotBlank() } ?: line
+            ContentSource.PICACG -> link.planPicacg.takeIf { it.isNotBlank() } ?: line
+            else -> line
+        }
+        if (hasLiveClient(target)) {
+            booted = true
+            if (target == ContentSource.PICACG) ensurePicacgCategories()
+            loadRank()
+        } else {
+            booted = false
+            bootstrap()
+        }
+    }
+
+    /**
+     * 启用/关闭网络平台。
+     *
+     * 至少保留一个；关闭当前平台会切到第一个仍启用的平台。
+     * 启动页阶段会立刻重跑测速（旧一轮通过 link.prepareGeneration 取消）。
+     */
+    suspend fun setSourceEnabled(target: ContentSource, enabled: Boolean): Boolean {
+        if (!target.isNetworkSource()) return false
+        if (enabled == isSourceEnabled(target)) return true
+        if (!enabled && enabledNetworkSources().size <= 1) {
+            showNotice("至少保留一个平台")
+            return false
+        }
+        if (!link.setEnabled(target, enabled)) return false
+
+        if (!enabled && overrideSource == target) overrideSource = null
+        // 活动标签页属于被关闭的平台时，取消高亮，避免“Tab 选中但内容是别的源”
+        if (!enabled && activeBrowseTab?.source == target) activeBrowseTabId = null
+        if (!enabled && link.isActive(target)) {
+            val fallback = enabledNetworkSources().firstOrNull() ?: ContentSource.MANWA
+            source = fallback
+            clearSourceRuntime()
+            if (link.routesReady) bootstrap() else reprobeRoutes()
+        } else if (!link.routesReady) {
+            // 启动页正在选平台：立即按新集合重跑；StartupScreen 的 LaunchedEffect 会接手
+            reprobeRoutes()
+        }
+        return true
+    }
+
+    /** 只清列表状态，保留已建立的连接（切源时用，避免每次切源都重新握手）。 */
+    private fun resetListState() {
         rank = emptyList()
         results = emptyList()
         rankPage = 0
         searchPage = 0
         rankHasMore = true
         searchHasMore = true
-        session = null
-        jm = null
-        line = null
         error = null
-        booted = false
-        bootstrap()
     }
+
+
+
+
+
+    // ==================== 浏览标签页 / 宇总排行 ====================
+
+    private fun loadBrowseTabs() {
+        val saved = runCatching {
+            store.getState(KEY_BROWSE_TABS)?.let { BrowseTabsJson.decodeFromString<List<BrowseTab>>(it) }
+        }.getOrNull()
+        val tabs = if (saved.isNullOrEmpty()) {
+            defaultBrowseTabs().toMutableList()
+        } else {
+            saved.toMutableList()
+        }
+        if (tabs.none { it.id == DEFAULT_BROWSE_TAB_ID }) {
+            tabs.add(0, defaultBrowseTabs().first { it.id == DEFAULT_BROWSE_TAB_ID })
+        }
+        browseTabs = tabs.distinctBy { it.id }
+        // 启动仍固定“漫蛙 · 一般向”，不恢复上次 Tab（与既有启动默认视图保持一致）
+        activeBrowseTabId = DEFAULT_BROWSE_TAB_ID
+        if (saved == null || browseTabs.size != saved.size) saveBrowseTabs()
+    }
+
+    private fun saveBrowseTabs() {
+        runCatching { store.putState(KEY_BROWSE_TABS, BrowseTabsJson.encodeToString(browseTabs)) }
+    }
+
+    /** 把当前筛选状态写回活动标签页（切 Tab / 手动切源前调用）。 */
+    fun syncActiveBrowseTab() {
+        val id = activeBrowseTabId ?: return
+        val current = browseTabs.firstOrNull { it.id == id } ?: return
+        val updated = captureBrowseTab(current)
+        if (updated == current) return
+        browseTabs = browseTabs.map { if (it.id == id) updated else it }
+        saveBrowseTabs()
+    }
+
+    private fun captureBrowseTab(tab: BrowseTab): BrowseTab = when (tab.pageType) {
+        BrowsePageType.MANWA_CLASSES -> tab.copy(
+            manwaGender = manwaGender,
+            manwaArea = manwaArea,
+            manwaEnd = manwaEnd,
+            manwaOrder = manwaOrder,
+            manwaTags = manwaTags,
+        )
+        BrowsePageType.MANWA_RANK -> tab
+        BrowsePageType.JM_PROMOTE -> tab
+        BrowsePageType.JM_CATEGORY -> tab.copy(jmCategory = jmCategory, jmOrder = jmOrder)
+        BrowsePageType.JM_SERIALIZATION -> tab.copy(jmDay = jmDay)
+        BrowsePageType.JM_WEEK -> tab.copy(jmWeekId = jmWeekId)
+        BrowsePageType.PICACG_RANK, BrowsePageType.PICACG_CATEGORY -> tab.copy(picacgCategory = picacgCategory)
+        BrowsePageType.YUZONG_RANK -> tab.copy(
+            yuzongPlatformId = yuzongPlatformId,
+            yuzongSubId = yuzongSubId,
+        )
+    }
+
+    /** 切换浏览标签页；会先把当前筛选存回旧 Tab，再应用新 Tab。 */
+    suspend fun selectBrowseTab(id: String) {
+        val target = browseTabs.firstOrNull { it.id == id } ?: return
+        if (target.id == activeBrowseTabId) {
+            if (target.pageType == BrowsePageType.YUZONG_RANK) loadYuzong(force = true)
+            return
+        }
+        syncActiveBrowseTab()
+        activeBrowseTabId = target.id
+        applyBrowseTab(target)
+    }
+
+    /** 新增标签页并立即切过去。 */
+    suspend fun addBrowseTab(pageType: BrowsePageType, name: String? = null) {
+        val id = "custom_${System.nanoTime()}"
+        val tab = newBrowseTab(
+            id = id,
+            pageType = pageType,
+            name = name?.trim().takeUnless { it.isNullOrBlank() } ?: defaultBrowseTabName(pageType),
+        )
+        browseTabs = browseTabs + tab
+        saveBrowseTabs()
+        activeBrowseTabId = tab.id
+        applyBrowseTab(tab)
+    }
+
+    /** 删除标签页；默认「漫蛙 · 一般向」保留，且至少保留一个。 */
+    suspend fun deleteBrowseTab(id: String) {
+        if (id == DEFAULT_BROWSE_TAB_ID) {
+            showNotice("默认的「漫蛙 · 一般向」标签不能删除")
+            return
+        }
+        if (browseTabs.size <= 1) {
+            showNotice("至少保留一个标签页")
+            return
+        }
+        val wasActive = id == activeBrowseTabId
+        browseTabs = browseTabs.filterNot { it.id == id }
+        saveBrowseTabs()
+        if (wasActive) {
+            val fallback = browseTabs.first()
+            activeBrowseTabId = fallback.id
+            applyBrowseTab(fallback)
+        }
+    }
+
+    fun renameBrowseTab(id: String, name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        browseTabs = browseTabs.map { if (it.id == id) it.copy(name = trimmed) else it }
+        saveBrowseTabs()
+    }
+
+    fun moveBrowseTab(id: String, delta: Int) {
+        val index = browseTabs.indexOfFirst { it.id == id }
+        if (index < 0) return
+        val target = (index + delta).coerceIn(0, browseTabs.lastIndex)
+        if (target == index) return
+        val list = browseTabs.toMutableList()
+        val item = list.removeAt(index)
+        list.add(target, item)
+        browseTabs = list
+        saveBrowseTabs()
+    }
+
+    private suspend fun applyBrowseTab(tab: BrowseTab) {
+        if (screen != Screen.Browse) root(Screen.Browse)
+        if (tab.pageType == BrowsePageType.YUZONG_RANK) {
+            yuzongPlatformId = tab.yuzongPlatformId
+            yuzongSubId = tab.yuzongSubId
+            activeBrowseTabId = tab.id
+            loadYuzong(force = true)
+            return
+        }
+        val targetSource = tab.source ?: return
+        if (!isSourceEnabled(targetSource)) {
+            showNotice("${platformLabel(targetSource)}已在启动设置中关闭，请先启用")
+            activeBrowseTabId = null
+            return
+        }
+        when (tab.pageType) {
+            BrowsePageType.MANWA_CLASSES -> {
+                manwaMode = ManwaMode.CLASSES
+                manwaGender = tab.manwaGender
+                manwaArea = tab.manwaArea
+                manwaEnd = tab.manwaEnd
+                manwaOrder = tab.manwaOrder
+                manwaTags = tab.manwaTags
+            }
+            BrowsePageType.MANWA_RANK -> {
+                manwaMode = ManwaMode.RANK
+                manwaTags = emptyList()
+            }
+            BrowsePageType.JM_PROMOTE,
+            BrowsePageType.JM_CATEGORY,
+            BrowsePageType.JM_SERIALIZATION,
+            BrowsePageType.JM_WEEK,
+            -> {
+                jmMode = when (tab.pageType) {
+                    BrowsePageType.JM_PROMOTE -> JmBrowseMode.PROMOTE
+                    BrowsePageType.JM_CATEGORY -> JmBrowseMode.CATEGORY
+                    BrowsePageType.JM_SERIALIZATION -> JmBrowseMode.SERIALIZATION
+                    else -> JmBrowseMode.WEEK
+                }
+                if (tab.pageType == BrowsePageType.JM_CATEGORY) {
+                    jmCategory = tab.jmCategory
+                    jmOrder = tab.jmOrder
+                }
+                if (tab.pageType == BrowsePageType.JM_SERIALIZATION) jmDay = tab.jmDay.coerceIn(1, 7)
+                if (tab.pageType == BrowsePageType.JM_WEEK) jmWeekId = tab.jmWeekId
+            }
+            BrowsePageType.PICACG_RANK -> picacgCategory = ""
+            // 老版本存的是分类 id，现在接口只认标题：无效就回到「全部」
+            BrowsePageType.PICACG_CATEGORY -> picacgCategory = tab.picacgCategory.takeIf { PicacgThemes.isValid(it) }.orEmpty()
+            BrowsePageType.YUZONG_RANK -> Unit
+        }
+        ensureBrowseSource(targetSource)
+        activeBrowseTabId = tab.id
+    }
+
+    private suspend fun ensureBrowseSource(target: ContentSource) {
+        if (!link.isActive(target)) {
+            switchSource(target)
+            return
+        }
+        // 同一个源：保留连接，按新筛选重新加载
+        resetListState()
+        if (!booted || !hasLiveClient(target)) {
+            clearSourceRuntime()
+            bootstrap()
+        } else {
+            loadRank()
+        }
+    }
+
+    // ==================== 宇总排行 ====================
+
+    suspend fun selectYuzongPlatform(id: String) {
+        val platform = PlatformCatalog.byId(id)
+        val changed = yuzongPlatformId != platform.id.id
+        yuzongPlatformId = platform.id.id
+        if (changed || !platform.isValidSub(yuzongSubId)) yuzongSubId = platform.defaultSub
+        syncActiveBrowseTab()
+        loadYuzong(force = true)
+    }
+
+    suspend fun selectYuzongSub(id: String) {
+        val platform = yuzongPlatform
+        if (!platform.isValidSub(id)) return
+        if (yuzongSubId == id) return
+        yuzongSubId = id
+        syncActiveBrowseTab()
+        loadYuzong(force = true)
+    }
+
+    suspend fun loadYuzong(force: Boolean = false) {
+        if (yuzongLoading) return
+        if (!force && yuzongItems.isNotEmpty()) return
+        val platform = yuzongPlatform
+        val sub = if (platform.isValidSub(yuzongSubId)) yuzongSubId else platform.defaultSub
+        yuzongSubId = sub
+        yuzongLoading = true
+        yuzongError = null
+        try {
+            yuzongItems = rankFetcher(platform, sub)
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            yuzongError = e.message ?: e::class.simpleName ?: "加载失败"
+        } finally {
+            yuzongLoading = false
+        }
+    }
+
+    /** 刷新当前浏览页；宇总榜单强制重新抓取，连接丢了就重连。 */
+    suspend fun refreshBrowse() {
+        clearOverrideSource()
+        if (activeBrowseTab?.pageType == BrowsePageType.YUZONG_RANK) {
+            loadYuzong(force = true)
+            return
+        }
+        if (currentSourceApi.refreshOffline()) return
+        resetListState()
+        if (!booted || !hasLiveClient(source)) {
+            clearSourceRuntime()
+            bootstrap()
+        } else {
+            loadRank()
+        }
+    }
+
+    /** 按禁漫号打开详情；返回 false 表示输入无效或 JM 不可用。 */
+    suspend fun openJmAlbumId(input: String): Boolean {
+        val id = JmAlbumJump.albumId(input)
+        if (id == null) {
+            showNotice("禁漫号必须是正整数")
+            return false
+        }
+        if (!link.jmEnabled) {
+            showNotice("JM 已在启动设置中关闭，请先启用")
+            return false
+        }
+        clearNotice()
+        error = null
+        jmJumpBusy = true
+        try {
+            if (!link.isActive(ContentSource.JM)) switchSource(ContentSource.JM) else if (!booted) bootstrap()
+            if (!ensureJmClient()) {
+                error = "JM 线路不可用，无法打开禁漫号 $id"
+                return false
+            }
+            go(Screen.Detail(Manga(id = id, name = "JM #$id")))
+            return true
+        } finally {
+            jmJumpBusy = false
+        }
+    }
+
+    /**
+     * 随机本：从 `/promote` 的「连载更新」板块里抽一本，避免连续抽到同一本。
+     * 推荐数据缓存 5 分钟，失败不写缓存。
+     */
+    suspend fun openRandomJmAlbum(): Boolean {
+        if (!link.jmEnabled) {
+            showNotice("JM 已在启动设置中关闭，请先启用")
+            return false
+        }
+        clearNotice()
+        error = null
+        jmJumpBusy = true
+        try {
+            if (!link.isActive(ContentSource.JM)) switchSource(ContentSource.JM) else if (!booted) bootstrap()
+            if (!ensureJmClient()) {
+                error = "JM 线路不可用，无法抽取随机本"
+                return false
+            }
+            val client = jm ?: return false
+            val now = System.currentTimeMillis()
+            val cached = jmPromoteSectionsCache
+            val sections = if (cached.isNotEmpty() && now - jmPromoteSectionsAt < 5 * 60 * 1000L) {
+                cached
+            } else {
+                runCatching { client.promoteSections() }
+                    .onFailure {
+                        if (it !is kotlinx.coroutines.CancellationException) {
+                            error = "JM 推荐加载失败：${it.message ?: it::class.simpleName}"
+                        }
+                    }
+                    .getOrElse { return false }
+                    .also {
+                        jmPromoteSectionsCache = it
+                        jmPromoteSectionsAt = now
+                    }
+            }
+            val pool = sections.firstOrNull { it.id == JmAlbumJump.SERIES_UPDATE_SECTION_ID }?.items
+                ?.takeIf { it.isNotEmpty() }
+                ?: sections.firstOrNull { it.items.isNotEmpty() }?.items
+                ?: emptyList()
+            val id = JmAlbumJump.choose(pool.map { it.id }, lastRandomJmAlbumId)
+            if (id == null) {
+                showNotice("随机池为空，请稍后再试")
+                return false
+            }
+            lastRandomJmAlbumId = id
+            go(Screen.Detail(Manga(id = id, name = "JM #$id")))
+            return true
+        } finally {
+            jmJumpBusy = false
+        }
+    }
+
+    /**
+     * 打开宇总榜单条目：先按标题做全局搜索；只有一个命中时直接进详情，
+     * 多个命中留在全局结果页让用户选，零命中给出提示。
+     */
+    suspend fun openYuzongItem(item: PlatformRankItem) {
+        globalSearch(item.title)
+        // 官方标题常带「（第2季）」「~xxx~」这类装饰，直接用会搜不到：再用清洗后的标题试一次
+        if (globalResults.isEmpty()) {
+            val cleaned = cleanedMigrationTitle(item.title)
+            if (cleaned.isNotBlank() && !cleaned.equals(item.title.trim(), ignoreCase = true)) {
+                globalSearch(cleaned)
+            }
+        }
+        val hits = globalResults
+        when {
+            hits.size == 1 -> go(Screen.Detail(hits.first().manga))
+            hits.isEmpty() -> showNotice("在已启用图源里没有找到「${item.title}」")
+        }
+    }
+
     // ==================== 详情与章节 ====================
 
     /**
@@ -4442,61 +5213,17 @@ class AppState(
         )
         .map { it.first }
 
-    suspend fun detailOf(manga: Manga, requireChapters: Boolean = false): Manga? {
-        fun applyOverrides(list: List<Chapter>): List<Chapter> = list.map { ch ->
-            val custom = chapterTitleOverride(manga.id, ch.id)
-            if (custom.isNullOrBlank()) ch else ch.copy(name = custom)
-        }
-        if (activeSource() == ContentSource.PLUGIN) {
-            val plugin = activePlugin ?: return null
-            val found = runCatching { plugin.detail(manga.id) }.getOrNull() ?: return null
-            val chapters = runCatching { plugin.chapters(manga.id) }.getOrDefault(emptyList())
-            return toPluginManga(found).copy(
-                chapterList = normalizedChapters(applyOverrides(chapters.map { Chapter(id = it.id, name = it.name, sort = it.order) })),
-            )
-        }
-        if (activeSource() == ContentSource.LOCAL) {
-            return localItems.firstOrNull { it.id == manga.id }?.copy(chapterList = localChapters(manga.id))
-        }
-        if (activeSource() == ContentSource.PICACG) {
-            val client = picacg ?: return null
-            return runCatching { client.detail(manga.id) }.getOrNull()?.let { comic ->
-                if (requireChapters && comic.episodes.isEmpty()) return@let null
-                comic.episodes.forEach { ep -> picacgChapterIndex[ep.id] = comic.id to ep.order }
-                toPicacgManga(comic).copy(
-                    chapterList = normalizedChapters(applyOverrides(comic.episodes.map { ep ->
-                        Chapter(id = ep.id, name = ep.title, sort = ep.order)
-                    })),
-                )
-            }
-        }
-        if (activeSource() == ContentSource.JM) {
-            if (!requireClient()) return null
-            val client = jm ?: return null
-            return runCatching { client.album(manga.id) }.getOrNull()?.let { album ->
-                // JM 对已下架/不存在的作品会返回占位专辑，名字就是那句提示
-                val invalidName = album.name.contains("不存在") || album.name.contains("下架")
-                if (invalidName) return@let null
-                if (requireChapters && album.chapters.isEmpty()) return@let null
-                Manga(
-                    id = album.id,
-                    name = album.name,
-                    author = album.author,
-                    text = album.description,
-                    picx = client.coverUrl(album.id),
-                    tags = album.tags.map { tag -> TagItem(name = tag) },
-                    chapterList = normalizedChapters(applyOverrides(album.chapters.map { chapter ->
-                        Chapter(id = chapter.id, name = chapter.name, sort = chapter.sort)
-                    })),
-                )
-            }
-        }
-        val session = session ?: return null
-        val found = runCatching { manwaCall { it.detail(manga.id) } }.getOrNull()?.data
-        if (requireChapters && found != null && found.chapterList.isEmpty()) return null
-        return found?.copy(chapterList = normalizedChapters(applyOverrides(found.chapterList)))
-    }
-
+    /**
+     * 拉详情（含章节）。
+     *
+     * 不再按源分支：由各源 [SourceApi.detail] 实现。
+     * `requireChapters=true` 用于「探测某个源是否有这本书」：
+     * JM 对已下架作品会返回名为「漫画不存在或已下架」的占位专辑，实现里必须当成失败。
+     */
+    suspend fun detailOf(manga: Manga, requireChapters: Boolean = false): Manga? =
+        runCatching { currentSourceApi.detail(manga, requireChapters) }
+            .getOrNull()
+            ?.also { rememberChapters(manga.id, it.chapterList) }
     /** 打开阅读器（从详情页）。 */
     suspend fun openReader(manga: Manga, chapter: Chapter, startPage: Int = 0) = openChapter(
         mangaId = manga.id,
@@ -4505,6 +5232,7 @@ class AppState(
         chapterId = chapter.id,
         chapterName = chapter.name,
         startPage = startPage,
+        chapterList = manga.chapterList,
     )
 
     /** 打开阅读器（从书架/历史恢复）。 */
@@ -4540,6 +5268,7 @@ class AppState(
         chapterId: String,
         chapterName: String,
         startPage: Int = 0,
+        chapterList: List<Chapter> = emptyList(),
     ) {
         if (chapterId.isBlank()) {
             error = "没有可继续的章节，请重新打开该漫画选择章节"
@@ -4549,6 +5278,7 @@ class AppState(
         error = null
         status = "加载章节：$chapterName"
         try {
+            // 已下载的章节直接读本地；否则交给当前源实现（不再按源分支）
             val local = downloads.localPages(mangaId, chapterId)
             var effectiveName = chapterName
             var prevId: String? = null
@@ -4558,50 +5288,23 @@ class AppState(
             if (local.isNotEmpty()) {
                 pages = local.map { it.toUri().toString() }
                 readerImageHosts = emptyList()
-            } else if (activeSource() == ContentSource.PLUGIN) {
-                val plugin = activePlugin ?: return
-                val outcome = runCatching { plugin.pages(chapterId) }
-                pages = outcome.getOrDefault(emptyList())
-                if (pages.isEmpty()) {
-                    val detail = outcome.exceptionOrNull()?.let { "${it::class.simpleName}: ${it.message}" }
-                    error = if (detail != null) {
-                        "插件取图失败（${plugin.name}）：$detail"
-                    } else {
-                        "插件返回 0 张图片（${plugin.name}）：该章节可能是 VIP/付费章节，或插件需要登录"
-                    }
-                    return
-                }
-            } else if (activeSource() == ContentSource.LOCAL) {
-                pages = localPages(mangaId)
-            } else if (activeSource() == ContentSource.PICACG) {
-                val client = picacg ?: return
-                val target = resolvePicacgChapter(mangaId, chapterId) ?: run {
-                    error = "找不到该章节对应的序号，无法取图"
-                    return
-                }
-                pages = runCatching { client.pages(target.first, target.second) }.getOrDefault(emptyList())
-                readerImageHosts = listOf(picacgImageHost) + PICACG_IMAGE_CANDIDATES
-            } else if (activeSource() == ContentSource.JM) {
-                if (!requireClient()) return
-                val client = jm ?: return
-                pages = runCatching { client.chapterImages(chapterId) }.getOrDefault(emptyList())
-                readerImageHosts = listOfNotNull(jmImageHost.takeIf { it.isNotBlank() }) +
-                    jmImageCandidates.map { it.trim().removePrefix("https://").removePrefix("http://") }
             } else {
-                val session = session ?: return
-                val content = runCatching { manwaCall { it.chapters(chapterId) } }.getOrNull()?.data
-                val host = content?.let { resolveManwaImageHost(it) }
-                pages = content?.let { manifest -> ChapterUrls.pages(manifest, host) }.orEmpty()
-                // 记录本章可用的备用图源：图片 404/超时时换域名重试
-                readerImageHosts = buildList {
-                    listOfNotNull(host).forEach { add(it) }
-                    content?.currentImgDomain?.takeIf { it.isNotBlank() }?.let { add(it) }
-                    content?.imgDomains?.let { addAll(it) }
-                }.map { it.trim() }.filter { it.isNotBlank() }.distinct()
-                // 从书架/上一话跳进来时没有章节名，用接口返回的 name 兜底
-                effectiveName = chapterName.ifBlank { content?.name.orEmpty() }
-                prevId = content?.prev?.takeIf { it.isNotBlank() }
-                nextId = content?.next?.takeIf { it.isNotBlank() }
+                val fetched = pagesForTest?.invoke(chapterId)
+                    ?: currentSourceApi.pages(Manga(id = mangaId, name = mangaTitle, picx = coverUrl), Chapter(id = chapterId, name = chapterName))
+                pages = fetched.urls
+                effectiveName = effectiveName.ifBlank { fetched.chapterName }
+                prevId = fetched.prevChapterId
+                nextId = fetched.nextChapterId
+            }
+
+            // 这次手上有目录就缓存下来：阅读器里翻话时不必再拉一遍
+            rememberChapters(mangaId, chapterList)
+            // 有些源（JM）的章节接口不给相邻章节 id：按目录顺序兜底，否则没有上一话/下一话
+            if (prevId == null || nextId == null) {
+                val (prev, nextOne) = runCatching { neighborChapterIds(mangaId, chapterId, chapterList) }
+                    .getOrDefault(null to null)
+                prevId = prevId ?: prev
+                nextId = nextId ?: nextOne
             }
 
             if (pages.isEmpty()) {
@@ -4634,41 +5337,90 @@ class AppState(
         }
     }
 
+    /** 测试用：替换「取某章页表」，避免预热测试真的去连站点。 */
+    internal var peekPagesForTest: (suspend (String) -> List<String>)? = null
+
     /**
-     * 取某本漫画的章节列表（阅读器目录用）。
-     * 两个源走各自的接口，但都映射成统一的 [Chapter]。
+     * 取某章的图片列表，但**不切界面**（预取下一话用）。
+     *
+     * 已下载的章节直接给本地 `file://` 路径；否则走当前源实现。
+     * 失败返回空列表——预热是附加动作，不能影响阅读。
+     */
+    suspend fun peekChapterPages(
+        mangaId: String,
+        mangaTitle: String,
+        coverUrl: String,
+        chapterId: String,
+    ): List<String> {
+        if (chapterId.isBlank()) return emptyList()
+        peekPagesForTest?.let { return it(chapterId) }
+        val local = downloads.localPages(mangaId, chapterId)
+        if (local.isNotEmpty()) return local.map { it.toUri().toString() }
+        return runCatching {
+            currentSourceApi.pages(
+                Manga(id = mangaId, name = mangaTitle, picx = coverUrl),
+                Chapter(id = chapterId, name = ""),
+            ).urls
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * 取某本漫画的章节列表（阅读器目录用）；不再按源分支。
+     *
+     * 顺序统一走 [normalizedChapters]，与详情页、阅读器上一话/下一话保持一致。
      */
     suspend fun chaptersOf(mangaId: String): List<Chapter> {
-        if (activeSource() == ContentSource.PLUGIN) {
-            val plugin = activePlugin ?: return emptyList()
-            return runCatching { plugin.chapters(mangaId) }
-                .getOrDefault(emptyList())
-                .map { Chapter(id = it.id, name = it.name, sort = it.order) }
+        val raw = chaptersForTest?.invoke(mangaId)
+            ?: runCatching { currentSourceApi.chapters(mangaId) }.getOrDefault(emptyList())
+        val list = normalizedChapters(raw)
+        rememberChapters(mangaId, list)
+        return list
+    }
+
+    /** 测试用：替换「取章节列表」，避免上一话/下一话的兜底真的去连站点。 */
+    internal var chaptersForTest: (suspend (String) -> List<Chapter>)? = null
+
+    /** 测试用：替换「取某章页表」，最接近「JM 的章节接口不给 prev/next」这种源的行为。 */
+    internal var pagesForTest: (suspend (String) -> SourceChapterPages)? = null
+
+    /** 目录缓存：`源标签|书 id` → (时间, 章节列表)。 */
+    private val chapterCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<Chapter>>>()
+
+    /** 目录缓存有效期：翻话/换模式都会用到，太短等于没缓存。 */
+    private val chapterCacheTtlMs = 5 * 60 * 1000L
+
+    private fun chapterCacheKey(mangaId: String): String = "${sourceTag(source)}|$mangaId"
+
+    private fun rememberChapters(mangaId: String, list: List<Chapter>) {
+        if (mangaId.isBlank() || list.isEmpty()) return
+        chapterCache[chapterCacheKey(mangaId)] = System.currentTimeMillis() to list
+    }
+
+    private fun cachedChapters(mangaId: String): List<Chapter> {
+        val entry = chapterCache[chapterCacheKey(mangaId)] ?: return emptyList()
+        if (System.currentTimeMillis() - entry.first > chapterCacheTtlMs) {
+            chapterCache.remove(chapterCacheKey(mangaId))
+            return emptyList()
         }
-        if (activeSource() == ContentSource.LOCAL) return localChapters(mangaId)
-        if (activeSource() == ContentSource.PICACG) {
-            val client = picacg ?: return emptyList()
-            return runCatching { client.detail(mangaId) }.getOrNull()
-                ?.episodes
-                ?.map { ep ->
-                    picacgChapterIndex[ep.id] = mangaId to ep.order
-                    Chapter(id = ep.id, name = ep.title, sort = ep.order)
-                }
-                .orEmpty()
-        }
-        if (activeSource() == ContentSource.JM) {
-            val client = jm ?: return emptyList()
-            return runCatching { client.album(mangaId) }.getOrNull()
-                ?.chapters
-                ?.map { Chapter(id = it.id, name = it.name, sort = it.sort) }
-                .orEmpty()
-        }
-        val session = session ?: return emptyList()
-        return runCatching { manwaCall { it.detail(mangaId) } }
-            .getOrNull()
-            ?.data
-            ?.chapterList
-            .orEmpty()
+        return entry.second
+    }
+
+    /**
+     * 上一话 / 下一话的兜底：源接口没给相邻章节 id 时按目录顺序算。
+     *
+     * 漫蛙的章节接口会带 `prev/next`，JM 的接口**从不给**，所以从详情页点进来、
+     * 从书架续读都看不到「上一话/下一话」按钮（顺带让下一话预热也失效）。
+     * [known] 是调用方手上已有的目录（详情页/阅读器目录），为空时用缓存的，再没有才请求一次。
+     */
+    internal suspend fun neighborChapterIds(
+        mangaId: String,
+        chapterId: String,
+        known: List<Chapter> = emptyList(),
+    ): Pair<String?, String?> {
+        val list = known.ifEmpty { cachedChapters(mangaId).ifEmpty { chaptersOf(mangaId) } }
+        val index = list.indexOfFirst { it.id == chapterId }
+        if (index < 0) return null to null
+        return list.getOrNull(index - 1)?.id to list.getOrNull(index + 1)?.id
     }
     // ==================== 下载 ====================
 
@@ -4678,28 +5430,21 @@ class AppState(
             error = "「${chapter.name}」已经下载过了"
             return
         }
+        if (!currentSourceApi.supportsDownload) {
+            error = "本地漫画不需要下载"
+            return
+        }
         if (!requireClient()) return
         busy = true
         error = null
         status = "准备下载：${chapter.name}"
         try {
-            val pages = if (source == ContentSource.LOCAL) {
-                error = "本地漫画不需要下载"
-                return
-            } else if (source == ContentSource.PICACG) {
-                val client = picacg ?: return
-                val target = resolvePicacgChapter(manga.id, chapter.id)
-                if (target == null) {
-                    error = "找不到该章节对应的序号，无法下载"
+            // 取图逻辑与阅读器共用同一个实现，避免两处写法不一致（哔咔序号、JM 图床等）
+            val pages = runCatching { currentSourceApi.pages(manga, chapter).urls }
+                .getOrElse {
+                    error = it.message ?: "取图失败：${it::class.simpleName}"
                     return
                 }
-                runCatching { client.pages(target.first, target.second) }.getOrDefault(emptyList())
-            } else if (source == ContentSource.JM) {
-                runCatching { jmCall { it.chapterImages(chapter.id) } }.getOrDefault(emptyList())
-            } else {
-                val content = runCatching { manwaCall { it.chapters(chapter.id) } }.getOrNull()?.data
-                content?.let { manifest -> ChapterUrls.pages(manifest, resolveManwaImageHost(manifest)) }.orEmpty()
-            }
             if (pages.isEmpty()) {
                 error = "该章节没有可用图片，无法下载"
                 return
@@ -4722,12 +5467,13 @@ class AppState(
     private fun connect(target: String) {
         line = target
         session = ResilientManwa(
-            lines = availableLines.ifEmpty { listOf(target) },
+            lines = link.availableLines.ifEmpty { listOf(target) },
             initialLine = target,
             onLineChange = { switched ->
                 line = switched
                 runCatching { store.putState(KEY_LAST_LINE, switched) }
             },
+            cookieJar = manwaCookies,
         )
     }
 
@@ -4744,8 +5490,8 @@ class AppState(
         pinnedLine = null
         runCatching { store.putState(KEY_PINNED_LINE, "") }
         val config = runCatching { RouteConfigLoader.load() }.getOrNull() ?: return
-        val manwaPool = fullLinePool(config.normalizedLines, config.sources)
-        availableLines = manwaPool
+        link.applyPools(config)
+        val manwaPool = link.availableLines
         status = "重新探测线路…"
         try {
             val fastest = RouteSelector.pickFastest(manwaPool, 6_000)
@@ -4766,36 +5512,256 @@ class AppState(
         private set
 
     /**
-     * 检查远端配置是否有更新：有就顺手应用，并刷新线路池。
+     * 记录配置来源的版本与时间信息。
      *
-     * 和手机端「检查配置更新」一致——只拉配置、不动当前连接，重新测速后才生效。
+     * 三处读配置的地方（启动测速、bootstrap、刷新/检查更新）都走这里，
+     * 避免像以前那样各写各的、漏更新某个字段。
+     *
+     * @param fromRemote true 表示刚从远端下载并写入本地副本；false 表示按加载顺序取到的现有配置。
      */
-    suspend fun checkConfigUpdate() {
-        configCheckResult = "检查中…"
-        runCatching { RouteConfigLoader.refreshFromRemote() }
-            .onSuccess { config ->
-                val older = configVersion
-                availableLines = fullLinePool(config.normalizedLines, config.sources)
-                availableLines2 = fullLinePool(jmLineCandidates(config.normalizedLines2), config.sources2)
-                manwaImageCandidates = config.sources
-                jmImageCandidates = config.sources2
-                manwaApiCount = config.normalizedLines.size
-                manwaBackupCount = config.sources.size
-                jmApiCount = config.normalizedLines2.size
-                jmBackupCount = config.sources2.size
-                configVersion = config.version
-                configIsBundled = false
-                configCheckResult = if (config.version > older) {
-                    "发现新配置 v${config.version}（原 v$older），正在重新测速线路…"
-                } else {
-                    "已是最新（v${config.version}），正在重新测速线路…"
+    private fun applyConfigMeta(config: com.zycomic.app.net.RemoteRouteConfig, fromRemote: Boolean = false) {
+        configVersion = config.version
+        configUpdatedAt = config.updated_at.trim()
+        configUnknownFields = config.unknownFields
+        // 刷新成功即视为「本地副本」，与是否检测到版本变化无关
+        configIsBundled = if (fromRemote) false else RouteConfigLoader.isUsingBundled()
+        // 内置快照没有本地副本文件，此时不显示取值时间
+        configFetchedAt = if (configIsBundled) {
+            ""
+        } else {
+            runCatching {
+                val path = RouteConfigLoader.userConfigPath()
+                if (!java.nio.file.Files.exists(path)) return@runCatching ""
+                val at = java.nio.file.Files.getLastModifiedTime(path).toInstant()
+                java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+                    .withZone(java.time.ZoneId.systemDefault())
+                    .format(at)
+            }.getOrDefault("")
+        }
+    }
+
+    /**
+     * 启动后（以及之后每 6 小时）比对一次远程配置：版本变新就落地，并刷新设置页里的线路/图源数量。
+     *
+     * 以前只有手动点「获取配置并重新测速」才会更新，导致设置页长期显示旧配置。
+     * 这里不动现有连接、也不重测——只换池子和版本号，下一轮测速/重连自然用新值。
+     */
+    private fun maybeRefreshConfigInBackground() {
+        backgroundScope.launch {
+            // 让启动测速先跑起来，别和它抢网络
+            kotlinx.coroutines.delay(4_000)
+            while (true) {
+                if (!reprobeBusy && !link.preparingRoutes) {
+                    // 以「本地副本 / 内置快照」的版本为基准，比 configVersion 状态更可靠（启动早期可能还是 0）
+                    val local = runCatching { routeConfigLoader() }.getOrNull()
+                    val baseVersion = local?.version ?: configVersion
+                    val fetched = runCatching { RouteConfigLoader.fetchRemote() }.getOrNull()
+                    if (fetched != null && fetched.first.version > baseVersion) {
+                        val (remote, text) = fetched
+                        runCatching { RouteConfigLoader.saveUserCopy(text) }
+                        link.applyPools(remote)
+                        applyConfigMeta(remote, fromRemote = true)
+                        if (jmImageHost.isBlank()) jmImageHost = remote.sources2.firstOrNull().orEmpty()
+                        configCheckResult = "配置已自动更新到 v${remote.version}（漫蛙 ${link.availableLines.size} 条线路 · " +
+                            "${link.manwaImageCandidates.size} 个图源；可用「重新测速线路与图源」让新线路生效）"
+                        showNotice("线路配置已更新到 v${remote.version}")
+                    }
                 }
-                // 立刻按新线路池重新测速并切换
-                routesReady = false
-                prepareRoutes()
-                configCheckResult = configCheckResult.replace("正在重新测速线路…", "已重新测速并切换线路")
+                kotlinx.coroutines.delay(6 * 3_600_000L)
             }
-            .onFailure { configCheckResult = "检查失败：${it.message ?: it::class.simpleName}" }
+        }
+    }
+
+    /** 设置页「重新测速 / 获取配置」进行中的状态。 */
+    var reprobeBusy by mutableStateOf(false)
+        private set
+
+    var reprobeMessage by mutableStateOf("")
+        private set
+
+    /**
+     * 设置页触发的原地测速：重新加载配置 → 逐平台测线路与图源 → 用新结果重连当前源。
+     *
+     * 之前这里走的是 `reprobeRoutes()` + `prepareRoutes()`，会把 `link.routesReady` 置回 false，
+     * 界面立刻切回启动页并销毁设置页的协程，测速被自己取消——所以看起来“配置没更新/测速没反应”。
+     * 现在不碰 `link.routesReady`，测完直接在当前界面重连。
+     *
+     * @param fromRemote true 表示先从远端拉配置（失败时继续用当前配置）。
+     * @param reconnect 测完是否用新结果重连当前源；测试里关掉，避免真的发网络请求。
+     */
+    suspend fun reprobeFromSettings(fromRemote: Boolean = false, reconnect: Boolean = true) {
+        if (reprobeBusy) return
+        reprobeBusy = true
+        error = null
+        try {
+            // 配置切换前后各记一份数量，用来在界面上明确告诉用户「哪里变了」
+            val before = ConfigSnapshot(
+                version = configVersion,
+                manwaLines = link.availableLines.size,
+                jmLines = link.availableLines2.size,
+                manwaImages = link.manwaImageCandidates.size,
+                jmImages = link.jmImageCandidates.size,
+            )
+
+            var remoteApplied = false
+            val config = if (fromRemote) {
+                reprobeMessage = "获取远程配置…"
+                val fetched = runCatching { RouteConfigLoader.refreshFromRemote() }
+                    .onFailure {
+                        configCheckResult = "获取配置失败：${it.message ?: it::class.simpleName}"
+                        showNotice("获取配置失败，继续使用当前配置")
+                    }
+                    .getOrNull()
+                if (fetched != null) remoteApplied = true
+                fetched ?: routeConfigLoader()
+            } else {
+                reprobeMessage = "读取线路配置…"
+                routeConfigLoader()
+            }
+
+            if (config != null) {
+                link.applyPools(config)
+                applyConfigMeta(config, fromRemote = remoteApplied)
+                if (jmImageHost.isBlank()) jmImageHost = config.sources2.firstOrNull().orEmpty()
+            }
+
+            if (fromRemote) {
+                val after = ConfigSnapshot(
+                    version = configVersion,
+                    manwaLines = link.availableLines.size,
+                    jmLines = link.availableLines2.size,
+                    manwaImages = link.manwaImageCandidates.size,
+                    jmImages = link.jmImageCandidates.size,
+                )
+                configCheckResult = describeConfigChange(before, after)
+            }
+
+            // 逐平台测速：线路与图源分开测，结果同时写回启动页状态，启动页不会显示旧数据
+            if (isSourceEnabled(ContentSource.MANWA)) {
+                reprobeMessage = "漫蛙：测速 ${manwaProbeTargets(link.availableLines).size}/${link.availableLines.size} 条线路…"
+                link.setRouteStep(ContentSource.MANWA, PlatformProbe.pending("漫蛙").copy(note = "测速中…"))
+                val results = probeSafely(
+                    { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { platformProber.probeManwa(link.availableLines, 6_000) } },
+                    emptyList(),
+                )
+                val best = results.filter { it.ok }.minByOrNull { it.millis }
+                val image = probeImageHostsFor("漫蛙", link.manwaImageCandidates)
+                if (best != null) {
+                    link.planManwa = best.line
+                    runCatching { store.putState(KEY_PLAN_MANWA, best.line) }
+                    recordProbeHistory(best.line, best.millis)
+                }
+                if (image != null) {
+                    link.planManwaImage = image.first
+                    manwaImageHost = image.first
+                    runCatching { store.putState(KEY_PLAN_MANWA_IMAGE, image.first) }
+                }
+                link.setRouteStep(
+                    ContentSource.MANWA,
+                    summarize(
+                        name = "漫蛙",
+                        results = results,
+                        previous = link.planManwa,
+                        image = image?.first.orEmpty(),
+                        imageFallback = link.planManwaImage,
+                    ).copy(total = link.availableLines.size, note = probeNote(results, link.planManwa)),
+                )
+            }
+
+            if (isSourceEnabled(ContentSource.JM)) {
+                reprobeMessage = "JM：测速 ${link.availableLines2.size} 条线路…"
+                link.setRouteStep(ContentSource.JM, PlatformProbe.pending("JM").copy(note = "测速中…"))
+                if (jmImageHost.isBlank()) {
+                    link.setRouteStep(
+                        ContentSource.JM,
+                        PlatformProbe(name = "JM", done = true, error = "配置里没有 JM 图源（sources2）"),
+                    )
+                } else {
+                    val candidates = orderedByHistory(link.availableLines2).take(JM_PROBE_LIMIT)
+                    val results = probeSafely(
+                        { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { platformProber.probeJm(candidates, jmImageHost, 5_000) } },
+                        emptyList(),
+                    )
+                    val best = results.filter { it.ok }.minByOrNull { it.millis }
+                    val image = probeImageHostsFor("JM", link.jmImageCandidates)
+                    if (best != null) {
+                        link.planJm = best.line
+                        runCatching { store.putState(KEY_PLAN_JM, best.line) }
+                        recordProbeHistory(best.line, best.millis)
+                    }
+                    if (image != null) {
+                        link.planJmImage = image.first
+                        jmImageHost = image.first
+                        runCatching { store.putState(KEY_PLAN_JM_IMAGE, image.first) }
+                    }
+                    link.setRouteStep(
+                        ContentSource.JM,
+                        summarize(
+                            name = "JM",
+                            results = results,
+                            previous = link.planJm,
+                            image = image?.first.orEmpty(),
+                            imageFallback = link.planJmImage,
+                        ).copy(total = link.availableLines2.size, note = probeNote(results, link.planJm)),
+                    )
+                }
+            }
+
+            if (isSourceEnabled(ContentSource.PICACG)) {
+                reprobeMessage = "哔咔：测速 ${link.picacgLines.size} 条线路…"
+                link.setRouteStep(ContentSource.PICACG, PlatformProbe.pending("哔咔").copy(note = "测速中…"))
+                val results = probeSafely(
+                    { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { platformProber.probePicacg(link.picacgLines, 4_000) } },
+                    emptyList(),
+                )
+                val best = results.filter { it.ok }.minByOrNull { it.millis }
+                val image = probeImageHostsFor("哔咔", link.picacgImageCandidates)
+                if (best != null) {
+                    link.planPicacg = best.line
+                    runCatching { store.putState(KEY_PLAN_PICACG, best.line) }
+                    recordProbeHistory(best.line, best.millis)
+                }
+                if (image != null) {
+                    link.planPicacgImage = image.first
+                    link.picacgImageHost = image.first
+                    runCatching { store.putState(KEY_PLAN_PICACG_IMAGE, image.first) }
+                }
+                link.setRouteStep(
+                    ContentSource.PICACG,
+                    summarize(
+                        name = "哔咔",
+                        results = results,
+                        previous = link.planPicacg,
+                        image = image?.first.orEmpty(),
+                        imageFallback = link.planPicacgImage,
+                    ).copy(total = link.picacgLines.size, note = probeNote(results, link.planPicacg)),
+                )
+            }
+
+            link.refreshImageHostGroups()
+            markFullProbeDone()
+
+            if (reconnect) {
+                // 用新线路/图源重连当前源，否则界面还是旧连接（看起来“配置没生效”）
+                reprobeMessage = "重新连接当前平台…"
+                clearSourceRuntime()
+                bootstrap()
+                reprobeMessage = "已完成"
+                showNotice("线路与图源已更新：漫蛙 ${link.planManwa.ifBlank { "未选中" }}")
+            }
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            reprobeMessage = "测速失败：${e.message ?: e::class.simpleName}"
+            showNotice("重新测速失败：${e.message ?: e::class.simpleName}")
+        } finally {
+            reprobeBusy = false
+        }
+    }
+
+    /** 兼容旧调用：检查更新 = 拉远端配置 + 重新测速。 */
+    suspend fun checkConfigUpdate() {
+        reprobeFromSettings(fromRemote = true)
     }
 
     /**
@@ -4819,22 +5785,23 @@ class AppState(
             appendLine()
             appendLine("--- 配置 ---")
             appendLine("配置版本: v$configVersion（内置=$configIsBundled）")
-            appendLine("漫蛙: API $manwaApiCount 条 / 备用 $manwaBackupCount 个 / 当前线路 ${planManwa.ifBlank { "未选择" }}")
-            appendLine("JM: API $jmApiCount 条 / 备用 $jmBackupCount 个 / 当前线路 ${planJm.ifBlank { "未选择" }}")
-            appendLine("哔咔: 当前线路 ${planPicacg.ifBlank { "未选择" }}")
-            appendLine("漫蛙图源: ${planManwaImage.ifBlank { "未选择" }}（${manwaImageCandidates.size} 个候选）")
-            appendLine("JM 图源: ${jmImageHost.ifBlank { "未选择" }}（${jmImageCandidates.size} 个候选）")
-            appendLine("哔咔图源: ${picacgImageHost.ifBlank { "未选择" }}")
+            appendLine("漫蛙: 线路 ${link.availableLines.size} 条 / 图源 ${link.manwaImageCandidates.size} 个 / 当前线路 ${link.planManwa.ifBlank { "未选择" }}")
+            appendLine("JM: 线路 ${link.availableLines2.size} 条 / 图源 ${link.jmImageCandidates.size} 个 / 当前线路 ${link.planJm.ifBlank { "未选择" }}")
+            appendLine("哔咔: 线路 ${link.picacgLines.size} 条 / 图源 ${link.picacgImageCandidates.size} 个 / 当前线路 ${link.planPicacg.ifBlank { "未选择" }}")
+            appendLine("哔咔: 当前线路 ${link.planPicacg.ifBlank { "未选择" }}")
+            appendLine("漫蛙图源: ${link.planManwaImage.ifBlank { "未选择" }}（${link.manwaImageCandidates.size} 个候选）")
+            appendLine("JM 图源: ${jmImageHost.ifBlank { "未选择" }}（${link.jmImageCandidates.size} 个候选）")
+            appendLine("哔咔图源: ${link.picacgImageHost.ifBlank { "未选择" }}")
             appendLine()
             appendLine("--- 测速历史（前 15）---")
-            probeHistory.entries
+            link.probeHistorySnapshot().entries
                 .sortedBy { it.value }
                 .take(15)
                 .forEach { entry -> appendLine("${entry.key}  ${entry.value}ms") }
             appendLine()
             appendLine("--- 状态 ---")
             appendLine("当前模式: ${appMode.name} · 当前页面: ${screen::class.simpleName}")
-            appendLine("书签: 漫画 ${bookmarks.size} 条 / 小说 ${novelBookmarks.size} 条")
+            appendLine("书签: 漫画 ${bookmarks.size} 条 / 小说 ${novel.bookmarks.size} 条")
             appendLine("已读章节记录: ${chapterReadMap.values.sumOf { it.size }} 条")
             appendLine("下载: ${downloads.downloadedChapters().size} 章已下载")
             appendLine("扩展: ${installedExtensionKeys.size} 个已安装")
@@ -4860,41 +5827,7 @@ class AppState(
      * 打包版首次启动用的是 jar 内置快照，线路可能过期，靠这个手动更新。
      */
     suspend fun refreshConfig() {
-        busy = true
-        error = null
-        status = "刷新线路配置…"
-        try {
-            val config = RouteConfigLoader.refreshFromRemote()
-            // 与手机端一致：API 线路 + 备用域名（sources/sources2）都算线路池
-            val manwaPool = fullLinePool(config.normalizedLines, config.sources)
-            val jmPool = fullLinePool(jmLineCandidates(config.normalizedLines2), config.sources2)
-            availableLines = manwaPool
-            availableLines2 = jmPool
-            manwaImageCandidates = config.sources
-            jmImageCandidates = config.sources2
-            manwaApiCount = config.normalizedLines.size
-            manwaBackupCount = config.sources.size
-            jmApiCount = config.normalizedLines2.size
-            jmBackupCount = config.sources2.size
-            jmImageHost = config.sources2.firstOrNull().orEmpty()
-            configVersion = config.version
-            configIsBundled = false
-            session = null
-            jm = null
-            line = null
-            booted = false
-            bootstrap()
-            // 新线路池要重新测速才会真正切换，否则看起来「配置更新了但线路没变」
-            routesReady = false
-            prepareRoutes()
-        } catch (e: Exception) {
-            // 刷新失败不影响已有配置：提示一下，继续用本地/内置快照
-            error = null
-            showNotice("刷新配置失败，继续使用当前配置（${e.message ?: e::class.simpleName}）")
-        } finally {
-            busy = false
-            status = ""
-        }
+        reprobeFromSettings(fromRemote = true)
     }
     /** 重新下载一个失败的任务（重新取页再入队）。 */
     suspend fun retryDownload(task: com.zycomic.app.download.DownloadTask) {
@@ -5001,31 +5934,31 @@ class AppState(
                 // 2. 其次是书架里记录的规则
                 // 3. 最后再逐个试
                 if (host.isNotBlank()) {
-                    novelRules.indices.filter { i ->
-                        novelRules[i].baseUrls.any { it.contains(host, ignoreCase = true) }
+                    novel.rules.indices.filter { i ->
+                        novel.rules[i].baseUrls.any { it.contains(host, ignoreCase = true) }
                     }.forEach { add(it) }
                 }
-                val matched = novelRules.indexOfFirst { it.name.equals(wantedRule, ignoreCase = true) }
+                val matched = novel.rules.indexOfFirst { it.name.equals(wantedRule, ignoreCase = true) }
                 if (matched >= 0) add(matched)
-                novelRules.indices.forEach { if (it !in this) add(it) }
+                novel.rules.indices.forEach { if (it !in this) add(it) }
             }
-            novelInfo = info
+            novel.info = info
             busy = true
             status = "正在找这本书对应的书源…"
-            novelChapters = emptyList()
+            novel.chapters = emptyList()
             try {
                 for (index in order) {
-                    val rule = novelRules.getOrNull(index) ?: continue
+                    val rule = novel.rules.getOrNull(index) ?: continue
                     status = "尝试书源：${rule.name}"
                     val chapters = runCatching {
                         com.zycomic.app.novel.RuleNovelSource(rule).chapters(item.mangaId)
                     }.getOrDefault(emptyList())
                     if (chapters.isNotEmpty()) {
-                        selectNovelRule(index)
+                        novel.selectNovelRule(index)
                         if (item.source != "novel|${rule.name}") {
                             store.setSource(item.mangaId, "novel|${rule.name}")
                         }
-                        novelChapters = chapters
+                        novel.chapters = chapters
                         go(Screen.NovelDetail(info))
                         return
                     }
@@ -5071,6 +6004,64 @@ class AppState(
         go(Screen.Detail(manga))
     }
 
+    /**
+     * 右键「继续阅读」：直接打开上次读到的章节，不经过详情页。
+     *
+     * 记录来自别的源时会先切到那个源，并确认这本书在该源能打开；都不行再退回「打开详情」。
+     */
+    suspend fun resumeHistoryItem(item: ShelfItem) {
+        if (item.lastChapterId.isBlank()) {
+            showNotice("还没有阅读进度，先进详情页选章节")
+            openHistoryItem(item)
+            return
+        }
+        val preferred = sourceForHistoryTag(item.source)
+        val candidates = buildList {
+            add(preferred)
+            ContentSource.entries.forEach { if (it != preferred) add(it) }
+        }.filter { usableSource(it) }
+
+        for (candidate in candidates) {
+            // 记录就是当前源且标签一致：不用探测，直接续读
+            val sameSource = candidate == source &&
+                (item.source.equals(sourceTag(candidate), ignoreCase = true) ||
+                    item.source.equals(candidate.name.lowercase(), ignoreCase = true))
+            if (!sameSource) {
+                runCatching { if (source != candidate) switchSource(candidate) }
+                if (currentSourceApi.id != candidate) continue
+                val found = runCatching {
+                    detailOf(Manga(id = item.mangaId, name = item.title, picx = item.coverUrl))
+                }.getOrNull()
+                if (found == null) continue
+            }
+            resume(item)
+            return
+        }
+        showNotice("没能定位到这本书的来源，正在打开详情")
+        openHistoryItem(item)
+    }
+
+    /** 列表滚动位置：key → 第一项序号（切走再回来恢复，不必每次滚回顶部）。 */
+    private val listScrollIndex = mutableMapOf<String, Int>()
+
+    fun scrollIndexOf(key: String): Int = listScrollIndex[key] ?: 0
+
+    fun rememberScrollIndex(key: String, index: Int) {
+        listScrollIndex[key] = index.coerceAtLeast(0)
+    }
+
+    /** 命令面板（Ctrl+K）开关。 */
+    var showCommandPalette by mutableStateOf(false)
+        private set
+
+    fun toggleCommandPalette() {
+        showCommandPalette = !showCommandPalette
+    }
+
+    fun closeCommandPalette() {
+        showCommandPalette = false
+    }
+
     /** 这个源当前是否可用（避免为没登录/没插件的源做无意义探测）。 */
     private fun usableSource(target: ContentSource): Boolean = when (target) {
         ContentSource.MANWA -> true
@@ -5089,6 +6080,7 @@ class AppState(
 
     fun clearDownloads() {
         val removed = downloads.deleteAll()
+        invalidateDownloads()
         refreshStats()
         error = if (removed > 0) null else "没有已下载的章节"
     }
@@ -5108,9 +6100,7 @@ class AppState(
     }
     fun refreshLibrary() {
         categories = store.categories()
-        val all = store.shelf()
-        val novelShelf = all.filter { it.source.startsWith("novel", ignoreCase = true) }
-        val comicShelf = all.filterNot { it.source.startsWith("novel", ignoreCase = true) }
+        val comicShelf = store.shelf(ContentKindValue.COMIC)
         val base = selectedCategory?.let { id -> comicShelf.filter { it.categoryId == id } } ?: comicShelf
         shelfItems = when (shelfSort) {
             ShelfSort.ADDED -> base.sortedByDescending { it.addedAt }
@@ -5118,36 +6108,17 @@ class AppState(
             ShelfSort.TITLE -> base.sortedBy { it.title.lowercase() }
         }
         // 小说书架/历史完全独立，不走漫画的分类、排序、筛选
-        novelShelfItems = novelShelf.sortedByDescending { maxOf(it.addedAt, it.lastReadAt) }
-        val recent = store.recent(400)
-        recentItems = recent.filterNot { it.source.startsWith("novel", ignoreCase = true) }
-        novelRecentItems = recent
-            .filter { it.source.startsWith("novel", ignoreCase = true) && !it.onShelf }
+        novel.shelfItems = store.shelf(ContentKindValue.NOVEL)
+            .sortedByDescending { maxOf(it.addedAt, it.lastReadAt) }
+        recentItems = store.recent(ContentKindValue.COMIC, 400)
+        novel.recentItems = store.recent(ContentKindValue.NOVEL, 400)
+            .filter { !it.onShelf }
             .sortedByDescending { it.lastReadAt }
         readStats = store.readStats()
     }
 
-    /** 小说书架：移出书架（保留阅读记录）。 */
-    fun removeNovelFromShelf(mangaId: String) {
-        runCatching { store.removeFromShelf(mangaId) }
-        refreshLibrary()
-        showNotice("已移出小说书架")
-    }
 
-    /** 小说历史：彻底删除一条记录。 */
-    fun forgetNovel(mangaId: String) {
-        runCatching { store.forget(mangaId) }
-        refreshLibrary()
-    }
 
-    /** 清空小说历史（书架上的条目保留）。 */
-    fun clearNovelHistory(): Int {
-        val doomed = novelRecentItems
-        doomed.forEach { runCatching { store.forget(it.mangaId) } }
-        refreshLibrary()
-        showNotice("已清空小说历史：${doomed.size} 条")
-        return doomed.size
-    }
 
     fun isOnShelf(mangaId: String): Boolean =
         shelfItems.any { it.mangaId == mangaId } || runCatching { store.get(mangaId)?.onShelf }.getOrNull() == true
@@ -5164,11 +6135,358 @@ class AppState(
             ),
         )
         refreshLibrary()
+        if (activeSource() == ContentSource.MANWA) syncManwaFavorite(manga.id, add = true)
+    }
+
+    /**
+     * 本地书架变化后同步站点收藏（漫蛙已登录时才做）。
+     *
+     * 附加动作：线路不通/未登录/失败都静默跳过，绝不回滚本地书架。
+     */
+    private fun syncManwaFavorite(mangaId: String, add: Boolean) {
+        if (!manwaLoggedIn || mangaId.isBlank()) return
+        backgroundScope.launch {
+            try {
+                if (!ensureManwaSession()) return@launch
+                manwaCall { it.setFavorite(mangaId, add) }
+                manwaSyncResult = if (add) "已同步到站点收藏" else "已从站点取消收藏"
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // 站点同步失败不影响本地书架
+            }
+        }
+    }
+
+    private fun isManwaShelfItem(mangaId: String): Boolean =
+        store.get(mangaId)?.source.equals(sourceTag(ContentSource.MANWA), ignoreCase = true)
+
+    // ==================== 浏览页多选 ====================
+
+    /** 浏览页多选模式开关（长按不好用，桌面端用显式按钮）。 */
+    var browseSelectionMode by mutableStateOf(false)
+        private set
+
+    /** 已选中的漫画 id。 */
+    var browseSelection by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    /** 批量下载是否在跑（按钮据此禁用）。 */
+    var browseBatchBusy by mutableStateOf(false)
+        private set
+
+    var browseBatchStatus by mutableStateOf("")
+        private set
+
+    fun toggleBrowseSelectionMode() {
+        browseSelectionMode = !browseSelectionMode
+        if (!browseSelectionMode) browseSelection = emptySet()
+    }
+
+    fun toggleBrowseSelection(id: String) {
+        browseSelection = if (id in browseSelection) browseSelection - id else browseSelection + id
+    }
+
+    fun clearBrowseSelection() {
+        browseSelection = emptySet()
+    }
+
+    /** 多选只作用于当前可见集：搜索页按筛选/排序后的结果，浏览页按 rank。 */
+    private fun currentBrowseList(): List<Manga> =
+        if (screen == Screen.Search) visibleSearchResults else rank
+
+    /** 当前列表里被选中的漫画（按列表顺序）。 */
+    fun selectedBrowseMangas(): List<Manga> =
+        currentBrowseList().filter { it.id in browseSelection }
+
+    /** 筛选/排序或结果替换后，已选 id 可能已不在可见集里：裁掉避免计数与动作不一致。 */
+    private fun pruneBrowseSelectionToVisible() {
+        // 浏览页沿用 rank 的原语义，只裁剪搜索页
+        if (screen != Screen.Search || browseSelection.isEmpty()) return
+        val visibleIds = visibleSearchResults.map { it.id }.toSet()
+        if (browseSelection.any { it !in visibleIds }) {
+            browseSelection = browseSelection.filterTo(mutableSetOf()) { it in visibleIds }
+        }
+    }
+
+    fun selectAllBrowse() {
+        val visibleIds = currentBrowseList().map { it.id }.toSet()
+        val allVisibleSelected = visibleIds.isNotEmpty() && visibleIds.all { it in browseSelection }
+        // 搜索页与书架/历史一致：已全选时再点就是取消全选；浏览页保持只全选的原行为
+        browseSelection = if (screen == Screen.Search && allVisibleSelected) emptySet() else visibleIds
+    }
+
+    /** 当前列表（浏览页 / 搜索结果）的条目数：多选条据此显示「全选 / 取消全选」。 */
+    fun visibleBrowseCount(): Int = currentBrowseList().size
+
+    /** 批量加入书架；返回新增数量（已在书架的会跳过）。 */
+    fun addBrowseSelectionToShelf(): Int = addMangasToShelf(selectedBrowseMangas())
+
+    /** 批量加入书架（纯逻辑，便于离线测试）。 */
+    fun addMangasToShelf(targets: List<Manga>): Int {
+        if (targets.isEmpty()) return 0
+        var added = 0
+        val addedIds = mutableListOf<String>()
+        targets.forEach { manga ->
+            if (store.get(manga.id)?.onShelf == true) return@forEach
+            store.addToShelf(
+                ShelfItem(
+                    mangaId = manga.id,
+                    source = activeSource().name.lowercase(),
+                    knownChapters = manga.chapterList.size,
+                    title = manga.name,
+                    coverUrl = ChapterUrls.cover(manga).orEmpty(),
+                    author = manga.author,
+                ),
+            )
+            addedIds += manga.id
+            added++
+        }
+        refreshLibrary()
+        if (activeSource() == ContentSource.MANWA) {
+            addedIds.forEach { syncManwaFavorite(it, add = true) }
+        }
+        showNotice(if (added == 0) "选中的 ${targets.size} 本都已在书架" else "已加入书架：$added 本")
+        return added
+    }
+
+    /**
+     * 批量下载：把选中漫画的**全部章节**入队。
+     *
+     * 首次进入会先拉一次详情拿章节（列表里没有章节信息），
+     * 进度通过 [browseBatchStatus] 显示；单本失败不影响其它。
+     */
+    suspend fun downloadBrowseSelection() {
+        val targets = selectedBrowseMangas()
+        if (targets.isEmpty()) return
+        if (browseBatchBusy) return
+        browseBatchBusy = true
+        var ok = 0
+        var failed = 0
+        try {
+            targets.forEachIndexed { index, manga ->
+                browseBatchStatus = "下载排队 ${index + 1}/${targets.size}：${manga.name}"
+                val detail = runCatching { detailOf(manga) }.getOrNull()
+                val chapters = detail?.chapterList.orEmpty()
+                if (chapters.isEmpty()) {
+                    failed++
+                    return@forEachIndexed
+                }
+                chapters.forEach { chapter ->
+                    runCatching { downloadChapter(detail ?: manga, chapter) }
+                }
+                ok++
+            }
+            browseBatchStatus = "已排队 $ok 本" + if (failed > 0) "，失败 $failed 本" else ""
+            showNotice(browseBatchStatus)
+        } finally {
+            browseBatchBusy = false
+        }
     }
 
     fun removeFromShelf(mangaId: String) {
+        val wasManwa = isManwaShelfItem(mangaId)
         store.removeFromShelf(mangaId)
+        forgetHidden(mangaId)
         refreshLibrary()
+        if (wasManwa) syncManwaFavorite(mangaId, add = false)
+    }
+
+    // ==================== 书架隐藏（隐身） ====================
+
+    /** 这本书在书架上是否被「隐藏」。 */
+    fun isShelfHidden(mangaId: String): Boolean = mangaId in hiddenShelfIds
+
+    /**
+     * 这本书现在是否要显示成占位（隐藏了 + 本会话还没解锁）。
+     *
+     * 没设口令却存在隐藏条目（数据被外部改过）时也当遮住处理，不能漏出书名。
+     */
+    fun isShelfMasked(mangaId: String): Boolean = isShelfHidden(mangaId) && !shelfHideUnlocked
+
+    /** 当前需要遮住的漫画 id 集合（历史页等列表页用它判断要不要遮）。 */
+    val maskedShelfIds: Set<String>
+        get() = if (shelfHideUnlocked) emptySet() else hiddenShelfIds
+
+    /** 书架上被隐藏的本数（漫画 + 小说）。 */
+    val hiddenShelfCount: Int
+        get() {
+            if (hiddenShelfIds.isEmpty()) return 0
+            val ids = (shelfItems + novel.shelfItems).map { it.mangaId }.toSet()
+            return hiddenShelfIds.count { it in ids }
+        }
+
+    /** 隐藏这几本（隐身显示）。没设口令也能隐藏：设置页会提示先设口令。 */
+    fun hideShelfItems(mangaIds: List<String>) {
+        val ids = mangaIds.filter { it.isNotBlank() }
+        if (ids.isEmpty()) return
+        hiddenShelfIds = hiddenShelfIds + ids
+        persistHiddenShelf()
+        showNotice("已隐藏 ${ids.size} 本（书名与封面已遮住）")
+    }
+
+    /**
+     * 请求隐藏：还没设口令就像挂起，等界面弹「设置隐藏口令」框设好后再落（见 [confirmPendingHide]）。
+     *
+     * 书架、历史、浏览页的所有隐藏入口都走这里，保证「第一次隐藏必须先设口令」。
+     */
+    fun requestHideShelfItems(mangaIds: List<String>) {
+        val ids = mangaIds.filter { it.isNotBlank() }
+        if (ids.isEmpty()) return
+        if (!hasShelfHidePassword) {
+            pendingHideIds = ids
+            return
+        }
+        hideShelfItems(ids)
+    }
+
+    /** 口令框关掉：设好了就把挂起的隐藏落下去，取消就什么也不做。 */
+    fun confirmPendingHide() {
+        val ids = pendingHideIds ?: return
+        pendingHideIds = null
+        if (hasShelfHidePassword) hideShelfItems(ids)
+    }
+
+    fun cancelPendingHide() {
+        pendingHideIds = null
+    }
+
+    /** 点到了被隐藏的书（书架/历史/浏览）：弹口令框。 */
+    fun requestShelfHideUnlock() {
+        shelfHideUnlockPrompt = true
+    }
+
+    fun dismissShelfHideUnlock() {
+        shelfHideUnlockPrompt = false
+    }
+
+    /**
+     * 浏览页右键「隐藏」：不在书架的先加进书架，再标记隐藏。
+     *
+     * 这样「隐藏」之后在书架里能看到这条（占位状态），不会变成一条谁都找不到的记录。
+     */
+    fun requestHideManga(manga: Manga) {
+        val added = addShelfItemSilently(manga)
+        if (added) refreshLibrary()
+        requestHideShelfItems(listOf(manga.id))
+    }
+
+    /** 浏览页多选「隐藏」：不在书架的先批量加入书架，再一起隐藏。 */
+    fun hideBrowseSelection(): Int {
+        val targets = selectedBrowseMangas()
+        if (targets.isEmpty()) return 0
+        var added = false
+        targets.forEach { if (addShelfItemSilently(it)) added = true }
+        if (added) refreshLibrary()
+        clearBrowseSelection()
+        requestHideShelfItems(targets.map { it.id })
+        return targets.size
+    }
+
+    /** 加书架（不刷新、不提示）；返回是否新增。 */
+    private fun addShelfItemSilently(manga: Manga): Boolean {
+        if (store.get(manga.id)?.onShelf == true) return false
+        store.addToShelf(
+            ShelfItem(
+                mangaId = manga.id,
+                source = activeSource().name.lowercase(),
+                knownChapters = manga.chapterList.size,
+                title = manga.name,
+                coverUrl = ChapterUrls.cover(manga).orEmpty(),
+                author = manga.author,
+            ),
+        )
+        return true
+    }
+
+    /** 取消隐藏（已解锁或从菜单里直接点）。 */
+    fun unhideShelfItems(mangaIds: List<String>) {
+        val ids = mangaIds.toSet()
+        if (ids.isEmpty()) return
+        hiddenShelfIds = hiddenShelfIds - ids
+        persistHiddenShelf()
+        showNotice("已取消隐藏 ${ids.size} 本")
+    }
+
+    /**
+     * 请求取消隐藏：还锁着（有口令 + 没解锁）就先弹口令框，不能绕过口令点一下就露出来。
+     *
+     * 书架多选、历史右键与多选都走这里。
+     */
+    fun requestUnhideShelfItems(mangaIds: List<String>) {
+        val ids = mangaIds.filter { it.isNotBlank() }
+        if (ids.isEmpty()) return
+        if (shelfHideUnlocked || !hasShelfHidePassword || ids.none { isShelfMasked(it) }) {
+            unhideShelfItems(ids)
+        } else {
+            requestShelfHideUnlock()
+        }
+    }
+
+    private fun forgetHidden(mangaId: String) {
+        if (mangaId in hiddenShelfIds) {
+            hiddenShelfIds = hiddenShelfIds - mangaId
+            persistHiddenShelf()
+        }
+    }
+
+    private fun persistHiddenShelf() {
+        runCatching { store.putState(KEY_SHELF_HIDDEN, com.zycomic.app.novel.NovelRuleJson.encodeToString(hiddenShelfIds)) }
+    }
+
+    /** 已保存的隐藏口令（解密后）；没有则 null。 */
+    private fun storedShelfHidePassword(): String? {
+        val blob = runCatching { store.getState(KEY_SHELF_HIDE_PWD) }.getOrNull().orEmpty()
+        if (blob.isBlank()) return null
+        return SecretStore.decrypt(blob, secretKey)
+    }
+
+    /**
+     * 设置（或修改）隐藏口令。已有口令时必须先给对 [old]。
+     *
+     * @return 错误文案，null 表示成功
+     */
+    fun setShelfHidePassword(fresh: String, old: String? = null): String? {
+        val pwd = fresh.trim()
+        if (pwd.length < 4) return "口令至少 4 位"
+        val saved = storedShelfHidePassword()
+        if (saved != null && saved != old?.trim()) return "原口令不对"
+        runCatching { store.putState(KEY_SHELF_HIDE_PWD, SecretStore.encrypt(pwd, secretKey)) }
+        hasShelfHidePassword = true
+        // 刚设完口令先上锁：马上能看到遮挡效果
+        shelfHideUnlocked = false
+        showNotice(if (saved == null) "已设置隐藏口令" else "已修改隐藏口令并重新上锁")
+        return null
+    }
+
+    /** 清除隐藏口令（同时取消全部隐藏，否则隐藏的书就再没保护了）。 */
+    fun clearShelfHidePassword(old: String? = null): String? {
+        val saved = storedShelfHidePassword()
+        if (saved != null && saved != old?.trim()) return "原口令不对"
+        runCatching { store.putState(KEY_SHELF_HIDE_PWD, "") }
+        hasShelfHidePassword = false
+        shelfHideUnlocked = false
+        hiddenShelfIds = emptySet()
+        persistHiddenShelf()
+        showNotice("已清除隐藏口令，隐藏的书已全部显示")
+        return null
+    }
+
+    /** 输入口令解锁（只对本次会话有效）。返回错误文案，null 表示成功。 */
+    fun unlockShelfHide(input: String): String? {
+        val saved = storedShelfHidePassword()
+        if (saved == null) {
+            shelfHideUnlocked = true
+            return null
+        }
+        if (input.trim() != saved) return "口令不对"
+        shelfHideUnlocked = true
+        return null
+    }
+
+    /** 重新上锁（隐藏的书马上又变回占位）。 */
+    fun lockShelfHide() {
+        shelfHideUnlocked = false
     }
 
     /** 批量：移动到分类。 */
@@ -5180,8 +6498,11 @@ class AppState(
 
     /** 批量：移出书架（保留历史）。 */
     fun removeFromShelfMany(mangaIds: List<String>) {
+        val manwaIds = mangaIds.filter { isManwaShelfItem(it) }
         mangaIds.forEach { runCatching { store.removeFromShelf(it) } }
+        mangaIds.forEach { forgetHidden(it) }
         refreshLibrary()
+        manwaIds.forEach { syncManwaFavorite(it, add = false) }
         showNotice("已移出书架 ${mangaIds.size} 本")
     }
 
@@ -5234,6 +6555,8 @@ class AppState(
     fun go(screen: Screen) {
         error = null
         rememberModeScreen()
+        // 回到列表类页面时，全局搜索临时指定的来源要失效，否则浏览/搜索会拿错源的接口
+        if (isListScreen(screen)) clearOverrideSource()
         // 入栈到「当前页面所属模式」的栈；跨模式导航（如历史里点小说）先切模式
         if (isNovelScreen(this.screen)) novelBackStack.add(this.screen) else comicBackStack.add(this.screen)
         this.screen = screen
@@ -5253,6 +6576,7 @@ class AppState(
     fun root(screen: Screen) {
         error = null
         rememberModeScreen()
+        clearOverrideSource()
         // 清「当前模式」的栈：共用页（书架/历史/设置）不会把模式弄混
         stackForNovel().clear()
         this.screen = screen
@@ -5262,7 +6586,9 @@ class AppState(
     fun back() {
         val stack = stackForNovel()
         val previous = if (stack.isNotEmpty()) stack.removeAt(stack.lastIndex) else null
-        this.screen = previous ?: if (appMode == AppMode.NOVEL) Screen.NovelBrowse else Screen.Browse
+        val target = previous ?: if (appMode == AppMode.NOVEL) Screen.NovelBrowse else Screen.Browse
+        if (isListScreen(target)) clearOverrideSource()
+        this.screen = target
     }
 }
 /** 历史/书架记录里的来源标签 → 内容源。 */
@@ -5273,38 +6599,7 @@ fun sourceForHistoryTag(tag: String): ContentSource = when (tag.lowercase()) {
     "plugin" -> ContentSource.PLUGIN
     else -> ContentSource.MANWA
 }
-/** JM 的内置备用线路（与 Android 端 JmRouteManager.OFFLINE_LINES 一致）。 */
-val JM_OFFLINE_LINES: List<String> = listOf(
-    "https://www.cdnaspa.vip",
-    "https://www.cdnaspa.club",
-    "https://www.cdnplaystation6.vip",
-    "https://www.cdnplaystation6.cc",
-)
-
-/** JM 线路候选：配置的 lines2 + 内置备用，去重且保持顺序。 */
-/**
- * 完整线路池：配置的 API 线路 + 备用域名（手机端把 sources/sources2 也算进候选）。
- *
- * 手机端显示「漫蛙 100+ 条、JM 二三十条」，就是 API 线路 + 备用域名的合集；
- * 桌面端之前只用了 API 线路，所以少很多。
- */
-fun fullLinePool(apiLines: List<String>, backupDomains: List<String>): List<String> =
-    (apiLines + backupDomains.map { domain ->
-        val text = domain.trim().trimEnd('/')
-        if (text.startsWith("http")) text else "https://$text"
-    })
-        // 统一去掉首尾空白与结尾斜杠，避免同一线路因写法不同被当成两条
-        .map { it.trim().trimEnd('/') }
-        .filter { it.isNotEmpty() && it != "https:" && it != "http:" }
-        .distinct()
-
-fun jmLineCandidates(configured: List<String>): List<String> =
-    (configured + JM_OFFLINE_LINES).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-/**
- * 线路候选顺序：上次成功的线路优先，其余按配置顺序，去重。
- *
- * 这样"每次启动沿用上次路线"，只有它不可达时才往后试。
- */
+/** 线路候选顺序：上次成功的线路优先，其余按配置顺序，去重。 */
 fun routeCandidates(last: String?, configured: List<String>): List<String> =
     (listOfNotNull(last?.trim()?.takeIf { it.isNotEmpty() }) + configured.map { it.trim() })
         .filter { it.isNotEmpty() }
@@ -5318,11 +6613,90 @@ fun ContentSource.tag(): String = when (this) {
     ContentSource.PLUGIN -> "plugin"
     ContentSource.MANWA -> "manwa"
 }
+
+/** 三个需要启动测速的网络平台；本地/插件不参与。 */
+fun ContentSource.isNetworkSource(): Boolean =
+    this == ContentSource.MANWA || this == ContentSource.JM || this == ContentSource.PICACG
 /** 搜索历史最多保留多少条。 */
 const val SEARCH_HISTORY_LIMIT = 20
 
+/**
+ * 阅读缩放范围与步进：<1 图片变窄居中（连续阅读想一屏多看几张），>1 放大。
+ * 放在顶层而不是 AppState 的私有 companion 里，阅读器界面也要用。
+ */
+const val READER_ZOOM_MIN = 0.5f
+const val READER_ZOOM_MAX = 3f
+const val READER_ZOOM_STEP = 0.1f
+const val READER_ZOOM_DEFAULT = 1f
+
+/** 整章预取并发数范围：太小追不上阅读速度，太大容易被图源限流。 */
+const val READER_PREFETCH_CONCURRENCY_MIN = 1
+const val READER_PREFETCH_CONCURRENCY_MAX = 6
+const val READER_PREFETCH_CONCURRENCY_DEFAULT = 3
+
+/** 下一话预热页数范围。 */
+const val NEXT_PREFETCH_PAGES_MIN = 3
+const val NEXT_PREFETCH_PAGES_MAX = 30
+const val NEXT_PREFETCH_PAGES_DEFAULT = 10
+
+/** 保存图片的默认目录：`<用户目录>\Pictures\CFComic`。 */
+internal fun defaultReaderSaveDir(): java.nio.file.Path {
+    val base = System.getenv("USERPROFILE")?.takeIf { it.isNotBlank() } ?: System.getProperty("user.home")
+    return java.nio.file.Path.of(base, "Pictures", "CFComic")
+}
+
+/** 把文件名里不能用的字符换掉（书/章节名常带 / : ? * 等）。 */
+internal fun safeFileName(raw: String): String =
+    raw.trim()
+        .map { c -> if (c.isLetterOrDigit() || c in " -_()[]·.") c else '_' }
+        .joinToString("")
+        .take(80)
+        .ifBlank { "未命名" }
+
+/** 按魔数猜图片扩展名；认不出就按 .jpg 存。 */
+internal fun imageExtOf(bytes: ByteArray): String = when {
+    bytes.size >= 4 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() -> ".png"
+    bytes.size >= 4 && bytes[0] == 0x47.toByte() && bytes[1] == 0x49.toByte() -> ".gif"
+    bytes.size >= 12 && bytes[0] == 0x52.toByte() && bytes[1] == 0x49.toByte() && bytes[8] == 0x57.toByte() -> ".webp"
+    else -> ".jpg"
+}
+
 /** JM 启动时最多串行探测多少条线路（完整池可能二三十条，全试太慢）。 */
 const val JM_PROBE_LIMIT = 12
+
+/** 搜索/跳转时按需建立客户端最多试几条 JM 线路（每次 6 秒，太多会卡住界面）。 */
+const val ENSURE_CLIENT_TRIES = 4
+
+/** 配置刷新前后的线路/图源数量快照（只用于界面提示）。 */
+data class ConfigSnapshot(
+    val version: Int,
+    val manwaLines: Int,
+    val jmLines: Int,
+    val manwaImages: Int,
+    val jmImages: Int,
+)
+
+/**
+ * 生成「配置变化」的一行说明。
+ *
+ * 之前只显示版本号，用户看不出线路/图源到底有没有变；这里把四个数量都列出来，
+ * 没变化时也明确说「无变化」，避免继续怀疑配置没生效。
+ */
+fun describeConfigChange(before: ConfigSnapshot, after: ConfigSnapshot): String {
+    val parts = buildList {
+        if (after.version != before.version) add("v${before.version} → v${after.version}")
+        if (after.manwaLines != before.manwaLines) add("漫蛙线路 ${before.manwaLines} → ${after.manwaLines}")
+        if (after.jmLines != before.jmLines) add("JM 线路 ${before.jmLines} → ${after.jmLines}")
+        if (after.manwaImages != before.manwaImages) add("漫蛙图源 ${before.manwaImages} → ${after.manwaImages}")
+        if (after.jmImages != before.jmImages) add("JM 图源 ${before.jmImages} → ${after.jmImages}")
+    }
+    return if (parts.isEmpty()) {
+        "配置无变化（v${after.version}）：漫蛙 ${after.manwaLines} 条线路 / ${after.manwaImages} 个图源，" +
+            "JM ${after.jmLines} 条线路 / ${after.jmImages} 个图源"
+    } else {
+        "配置已更新：" + parts.joinToString("，")
+    }
+}
 
 /**
  * 把一次搜索放进历史：去重、最近的排最前、超长截断。

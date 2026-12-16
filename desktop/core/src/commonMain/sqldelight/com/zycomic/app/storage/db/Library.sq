@@ -16,7 +16,10 @@ CREATE TABLE shelf_item (
     last_page_total INTEGER NOT NULL DEFAULT 0,
     category_id INTEGER NOT NULL DEFAULT 0,
     source TEXT NOT NULL DEFAULT 'manwa',
-    known_chapters INTEGER NOT NULL DEFAULT 0
+    known_chapters INTEGER NOT NULL DEFAULT 0,
+    -- 内容类型：comic / novel。漫画与小说书架/历史靠这一列区分，
+    -- 不再依赖 ``source LIKE 'novel%'`` 这种字符串约定。
+    kind TEXT NOT NULL DEFAULT 'comic'
 );
 
 -- 书架分类。0 表示"未分类"，不建一行。
@@ -45,14 +48,24 @@ upsert:
 INSERT OR REPLACE INTO shelf_item(
     manga_id, title, cover_url, author, on_shelf, added_at, last_read_at,
     last_chapter_id, last_chapter_name, last_page, last_page_total, category_id,
-    source, known_chapters
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+    source, known_chapters, kind
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+selectShelfByKind:
+SELECT * FROM shelf_item WHERE on_shelf = 1 AND kind = :kind ORDER BY added_at DESC;
+
+selectRecentByKind:
+SELECT * FROM shelf_item WHERE last_read_at > 0 AND kind = :kind
+ORDER BY last_read_at DESC LIMIT :limit;
 
 setKnownChapters:
 UPDATE shelf_item SET known_chapters = :count WHERE manga_id = :mangaId;
 
 setSource:
 UPDATE shelf_item SET source = :source WHERE manga_id = :mangaId;
+
+setKind:
+UPDATE shelf_item SET kind = :kind WHERE manga_id = :mangaId;
 
 setOnShelf:
 UPDATE shelf_item SET on_shelf = :onShelf WHERE manga_id = :mangaId;

@@ -61,16 +61,44 @@ object RouteConfigLoader {
      * 从远程拉最新配置并写入用户副本，返回解析结果。
      * 失败时抛异常，由调用方提示（设置页）。
      */
-    suspend fun refreshFromRemote(client: OkHttpClient = plainClient()): RemoteRouteConfig =
+    suspend fun refreshFromRemote(client: OkHttpClient = plainClient()): RemoteRouteConfig {
+        val (config, text) = fetchRemote(client)
+        saveUserCopy(text)
+        return config
+    }
+
+    /**
+     * 只下载并解析远程配置，**不**写本地副本。
+     *
+     * 用于「先比版本再决定要不要落盘」：远程比本地旧时不该覆盖用户的副本。
+     *
+     * @return 解析结果与原始文本
+     */
+    suspend fun fetchRemote(client: OkHttpClient = plainClient()): Pair<RemoteRouteConfig, String> =
         withContext(Dispatchers.IO) {
-            val text = download(REMOTE_URL, client)
+            val text = downloadFirstAvailable(client)
             val config = RemoteRouteConfig.parse(text)
             require(config.normalizedLines.isNotEmpty()) { "远程配置里没有可用线路" }
-            val target = userConfigPath()
-            Files.createDirectories(target.parent)
-            Files.write(target, text.toByteArray())
-            config
+            config to text
         }
+
+    /** 把配置文本写入用户副本（`%APPDATA%\ZYComic\doh.json`）。 */
+    suspend fun saveUserCopy(text: String) = withContext(Dispatchers.IO) {
+        val target = userConfigPath()
+        Files.createDirectories(target.parent)
+        Files.write(target, text.toByteArray())
+    }
+
+    /** 按顺序试 [REMOTE_URLS]：HTTPS 经常握手超时，HTTP 通常更快。 */
+    private fun downloadFirstAvailable(client: OkHttpClient): String {
+        var last: Exception? = null
+        for (url in REMOTE_URLS) {
+            val result = runCatching { download(url, client) }
+            result.getOrNull()?.let { return it }
+            last = result.exceptionOrNull() as? Exception ?: last
+        }
+        throw last ?: IllegalStateException("下载线路配置失败：没有可用地址")
+    }
 
     /** 当前配置是否来自 jar 内置资源（设置页用于提示"可能过期"）。 */
     fun isUsingBundled(): Boolean =
@@ -89,7 +117,7 @@ object RouteConfigLoader {
             when {
                 Files.exists(userCopy) -> readFile(userCopy)
                 Files.exists(Path.of(LOCAL_SNAPSHOT)) -> readFile(Path.of(LOCAL_SNAPSHOT))
-                else -> readBundled() ?: download(REMOTE_URL, client)
+                else -> readBundled() ?: downloadFirstAvailable(client)
             }
         }
     }

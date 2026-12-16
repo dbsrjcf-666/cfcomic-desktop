@@ -2,6 +2,7 @@ package com.zycomic.app.desktop.ui
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.test.onNodeWithText
@@ -19,6 +20,9 @@ import kotlin.test.assertTrue
  */
 @OptIn(ExperimentalTestApi::class)
 class BrowseScreenTest {
+
+    /** 筛选条默认折叠（第一屏留给内容），测试里先展开再点标签。 */
+    private fun ComposeUiTest.expandFilters() = onNodeWithText("筛选").performClick()
 
     @Test
     fun `空列表时显示提示`() = runComposeUiTest {
@@ -101,6 +105,31 @@ class BrowseScreenTest {
         onNodeWithText("同人 · 周排行 · 已加载 80 条").assertIsDisplayed()
     }
     @Test
+    fun `筛选条默认折叠只显示摘要`() = runComposeUiTest {
+        setContent {
+            MaterialTheme {
+                BrowseScreen(
+                    mangas = listOf(Manga(id = "1", name = "作品甲")),
+                    onOpen = {},
+                    chipRows = listOf(
+                        ChipRow(
+                            options = listOf("" to "全部", "热血" to "热血", "校园" to "校园"),
+                            selected = "热血",
+                            onSelect = {},
+                        ),
+                    ),
+                )
+            }
+        }
+
+        // 折叠态：只有「筛选」按钮 + 一行摘要，具体标签按钮不占版面
+        onNodeWithText("筛选").assertIsDisplayed()
+        onNodeWithText("热血").assertIsDisplayed()
+        onNodeWithText("校园").assertDoesNotExist()
+        onNodeWithText("全部").assertDoesNotExist()
+    }
+
+    @Test
     fun `筛选条可点击并回调 key`() = runComposeUiTest {
         var picked: String? = null
         setContent {
@@ -118,6 +147,8 @@ class BrowseScreenTest {
                 )
             }
         }
+
+        expandFilters()
 
         onNodeWithText("同人").assertIsDisplayed()
         onNodeWithText("同人").performClick()
@@ -149,6 +180,8 @@ class BrowseScreenTest {
             }
         }
 
+        expandFilters()
+
         onNodeWithText("连载").assertIsDisplayed()
         onNodeWithText("周三").assertIsDisplayed()
 
@@ -173,6 +206,8 @@ class BrowseScreenTest {
                 )
             }
         }
+
+        expandFilters()
 
         // 回归：切到加载不出内容的源时，标签条不能跟着消失（否则回不去）
         onNodeWithText("漫蛙").assertIsDisplayed()
@@ -200,6 +235,8 @@ class BrowseScreenTest {
             }
         }
 
+        expandFilters()
+
         onNodeWithText("漫蛙").assertIsDisplayed()
         onNodeWithText("JM").assertIsDisplayed()
         onNodeWithText("哔咔").assertIsDisplayed()
@@ -224,6 +261,8 @@ class BrowseScreenTest {
             }
         }
 
+        expandFilters()
+
         onNodeWithText("漫蛙").performClick()
         assertEquals(0, calls)
     }
@@ -247,6 +286,8 @@ class BrowseScreenTest {
             }
         }
 
+        expandFilters()
+
         // 所有标签都要渲染出来（包括未选中的）
         onNodeWithText("热血").assertIsDisplayed()
         onNodeWithText("校园").assertIsDisplayed()
@@ -260,29 +301,18 @@ class BrowseScreenTest {
     }
 
     @Test
-    fun `搜索历史渲染并可再次点击搜索`() = runComposeUiTest {
-        var picked: String? = null
-        var cleared = false
+    fun `搜索页不再重复铺搜索历史`() = runComposeUiTest {
         setContent {
             MaterialTheme {
                 BrowseScreen(
                     mangas = listOf(Manga(id = "1", name = "作品甲")),
                     onOpen = {},
-                    searchHistory = listOf("热血", "校园"),
-                    onPickSearchHistory = { picked = it },
-                    onClearSearchHistory = { cleared = true },
                 )
             }
         }
 
-        onNodeWithText("搜索历史").assertIsDisplayed()
-        onNodeWithText("热血").assertIsDisplayed()
-        onNodeWithText("校园").assertIsDisplayed()
-
-        onNodeWithText("校园").performClick()
-        assertEquals("校园", picked)
-
-        onNodeWithText("清空").performClick()
-        assertTrue(cleared)
+        // 历史只在顶栏下拉里出现，网格里不应再有第二份标签墙
+        onNodeWithText("搜索历史").assertDoesNotExist()
+        onNodeWithText("热血").assertDoesNotExist()
     }
 }

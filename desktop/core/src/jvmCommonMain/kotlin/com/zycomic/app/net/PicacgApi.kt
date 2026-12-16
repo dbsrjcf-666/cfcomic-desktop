@@ -143,21 +143,47 @@ class PicacgApi(
         return parseComicList(data)
     }
 
-    /** 详情（`/comics/{id}`），含章节列表。 */
+    /**
+     * 详情（`/comics/{id}`），含章节列表。
+     *
+     * 章节**不能只看详情响应**：`/comics/{id}` 里通常没有 `eps`，
+     * 必须再翻 `/comics/{id}/eps?page=N`（与手机端 `allEpisodes` 一致），
+     * 否则详情页会出现「共 0 话」。
+     */
     suspend fun detail(comicId: String): PicacgComic {
         val data = request("/comics/${encodePathSegment(comicId)}")
         val comic = data["comic"] as? JsonObject ?: throw IOException("Picacg 详情响应缺少 comic")
-        val episodes = data["eps"]?.let { parseEpisodes(it) }.orEmpty()
-        // 详情里的章节可能存在 comics.eps 或顶层 eps 两种位置，这里都试
-        val fromComic = (comic["eps"]?.let { parseEpisodes(it) }).orEmpty()
-        return parseComic(comic).copy(episodes = episodes.ifEmpty { fromComic })
+        val inline = (data["eps"]?.let { parseEpisodes(it) }.orEmpty())
+            .ifEmpty { comic["eps"]?.let { parseEpisodes(it) }.orEmpty() }
+        // 详情自带章节就直接用；没有才翻页（线上通常没有，翻页是主要路径）
+        val episodes = if (inline.isNotEmpty()) {
+            inline
+        } else {
+            runCatching { allEpisodes(comicId) }.getOrDefault(emptyList())
+        }
+        return parseComic(comic).copy(episodes = episodes)
     }
 
     /** 分页章节列表（`/comics/{id}/eps?page=`）。 */
-    suspend fun episodes(comicId: String, page: Int = 1): List<PicacgEpisode> {
+    suspend fun episodes(comicId: String, page: Int = 1): PicacgEpisodesPage {
         val data = request("/comics/${encodePathSegment(comicId)}/eps?page=${page.coerceAtLeast(1)}")
-        val eps = data["eps"] ?: throw IOException("Picacg 章节响应缺少 eps")
-        return parseEpisodes(eps)
+        val eps = data["eps"] as? JsonObject ?: throw IOException("Picacg 章节响应缺少 eps")
+        val docs = eps["docs"] as? JsonArray ?: throw IOException("Picacg 章节响应缺少 docs[]")
+        val pages = (eps["pages"] as? JsonPrimitive)?.content?.toIntOrNull() ?: 1
+        return PicacgEpisodesPage(parseEpisodes(docs), page < pages, page)
+    }
+
+    /** 逐页拉完全部章节（最多 100 页，防止异常响应把内存打满）。 */
+    suspend fun allEpisodes(comicId: String): List<PicacgEpisode> {
+        val result = mutableListOf<PicacgEpisode>()
+        var page = 1
+        while (page <= MAX_EPISODE_PAGES) {
+            val current = episodes(comicId, page)
+            result += current.items
+            if (!current.hasMore) break
+            page++
+        }
+        return result.sortedBy { it.order }
     }
 
     /**
@@ -341,6 +367,9 @@ class PicacgApi(
         java.net.URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
     companion object {
+        /** 章节翻页上限。 */
+        private const val MAX_EPISODE_PAGES = 100
+
         private val JSON_MEDIA_TYPE = "application/json; charset=UTF-8".toMediaType()
         private val random = SecureRandom()
         private const val NONCE_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
@@ -350,6 +379,13 @@ class PicacgApi(
         }
     }
 }
+
+/** PicACG 章节的一页。 */
+data class PicacgEpisodesPage(
+    val items: List<PicacgEpisode>,
+    val hasMore: Boolean,
+    val page: Int,
+)
 
 /** PicACG 的分类。 */
 data class PicacgCategory(

@@ -47,12 +47,12 @@ fun NovelShelfScreen(state: AppState) {
     val scope = rememberCoroutineScope()
     var keyword by remember { mutableStateOf("") }
 
-    val items = remember(state.novelShelfItems, keyword) {
+    val items = remember(state.novel.shelfItems, keyword) {
         val q = keyword.trim()
         if (q.isEmpty()) {
-            state.novelShelfItems
+            state.novel.shelfItems
         } else {
-            state.novelShelfItems.filter {
+            state.novel.shelfItems.filter {
                 it.title.contains(q, ignoreCase = true) || it.author.contains(q, ignoreCase = true)
             }
         }
@@ -66,7 +66,7 @@ fun NovelShelfScreen(state: AppState) {
         ) {
             Text("小说书架", style = MaterialTheme.typography.titleMedium)
             Text(
-                text = "${state.novelShelfItems.size} 本",
+                text = "${state.novel.shelfItems.size} 本",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -83,16 +83,11 @@ fun NovelShelfScreen(state: AppState) {
         Spacer(Modifier.height(10.dp))
 
         if (items.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    text = if (state.novelShelfItems.isEmpty()) {
-                        "小说书架还是空的：在小说详情页点「加入书架」"
-                    } else {
-                        "没有匹配的书"
-                    },
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            EmptyState(
+                title = if (state.novel.shelfItems.isEmpty()) "小说书架还是空的" else "没有匹配的书",
+                hint = if (state.novel.shelfItems.isEmpty()) "在小说详情页点「加入书架」" else null,
+                glyph = ZyGlyph.Star,
+            )
             return
         }
 
@@ -110,7 +105,7 @@ fun NovelShelfScreen(state: AppState) {
                     item = item,
                     onOpen = { scope.launch { state.openShelfItem(item) } },
                     actionLabel = "移出",
-                    onAction = { state.removeNovelFromShelf(item.mangaId) },
+                    onAction = { state.novel.removeNovelFromShelf(item.mangaId) },
                 )
             }
         }
@@ -123,12 +118,12 @@ fun NovelHistoryScreen(state: AppState) {
     val scope = rememberCoroutineScope()
     var keyword by remember { mutableStateOf("") }
 
-    val items = remember(state.novelRecentItems, keyword) {
+    val items = remember(state.novel.recentItems, keyword) {
         val q = keyword.trim()
         if (q.isEmpty()) {
-            state.novelRecentItems
+            state.novel.recentItems
         } else {
-            state.novelRecentItems.filter {
+            state.novel.recentItems.filter {
                 it.title.contains(q, ignoreCase = true) || it.author.contains(q, ignoreCase = true)
             }
         }
@@ -154,7 +149,7 @@ fun NovelHistoryScreen(state: AppState) {
                 label = { Text("筛选书名/作者") },
                 modifier = Modifier.width(200.dp),
             )
-            OutlinedButton(onClick = { state.clearNovelHistory() }, enabled = items.isNotEmpty()) {
+            OutlinedButton(onClick = { state.novel.clearNovelHistory() }, enabled = items.isNotEmpty()) {
                 Text("清空历史")
             }
         }
@@ -182,7 +177,7 @@ fun NovelHistoryScreen(state: AppState) {
                     item = item,
                     onOpen = { scope.launch { state.openShelfItem(item) } },
                     actionLabel = "删除",
-                    onAction = { state.forgetNovel(item.mangaId) },
+                    onAction = { state.novel.forgetNovel(item.mangaId) },
                 )
             }
         }
@@ -197,7 +192,7 @@ private fun NovelLibraryRow(
     actionLabel: String,
     onAction: () -> Unit,
 ) {
-    val progress = state.novelProgressMap[item.mangaId]
+    val progress = state.novel.progressMap[item.mangaId]
     val progressText = when {
         progress != null -> "第 ${progress.chapterIndex + 1} 章 · ${progress.percent}%"
         item.lastChapterName.isNotBlank() -> "${item.lastChapterName} · ${item.lastPage.coerceIn(0, 100)}%"

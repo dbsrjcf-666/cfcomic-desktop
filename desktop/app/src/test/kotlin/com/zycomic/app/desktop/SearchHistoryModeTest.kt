@@ -17,11 +17,11 @@ class SearchHistoryModeTest {
         val state = newState()
         state.recordSearchHistory("斗破苍穹")
         assertEquals(listOf("斗破苍穹"), state.comicSearchHistory)
-        assertTrue(state.novelSearchHistory.isEmpty())
+        assertTrue(state.novel.searchHistory.isEmpty())
 
         state.switchAppMode(AppMode.NOVEL)
         state.recordSearchHistory("万古神帝")
-        assertEquals(listOf("万古神帝"), state.novelSearchHistory)
+        assertEquals(listOf("万古神帝"), state.novel.searchHistory)
         assertEquals(listOf("斗破苍穹"), state.comicSearchHistory)
 
         state.switchAppMode(AppMode.COMIC)
@@ -35,7 +35,7 @@ class SearchHistoryModeTest {
         state.switchAppMode(AppMode.NOVEL)
         state.recordSearchHistory("小说词")
         state.clearSearchHistory()
-        assertTrue(state.novelSearchHistory.isEmpty())
+        assertTrue(state.novel.searchHistory.isEmpty())
         assertEquals(listOf("漫画词"), state.comicSearchHistory)
     }
 
@@ -47,7 +47,7 @@ class SearchHistoryModeTest {
         state.switchAppMode(AppMode.NOVEL)
         state.recordSearchHistory("c")
         state.removeSearchHistory("c")
-        assertTrue(state.novelSearchHistory.isEmpty())
+        assertTrue(state.novel.searchHistory.isEmpty())
         assertEquals(listOf("b", "a"), state.comicSearchHistory)
     }
 }

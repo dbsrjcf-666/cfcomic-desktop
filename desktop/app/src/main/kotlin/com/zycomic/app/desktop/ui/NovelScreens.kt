@@ -125,17 +125,17 @@ fun NovelBrowseScreen(state: AppState) {
 
     val scope = rememberCoroutineScope()
 
-    val browsing = state.novelResults.isEmpty()
+    val browsing = state.novel.results.isEmpty()
 
-    val items = if (browsing) state.novelBrowseItems else state.novelResults
+    val items = if (browsing) state.novel.browseItems else state.novel.results
 
 
 
     LaunchedEffect(Unit) {
 
-        if (state.novelBrowseItems.isEmpty() && state.novelResults.isEmpty()) {
+        if (state.novel.browseItems.isEmpty() && state.novel.results.isEmpty()) {
 
-            state.loadNovelBrowse("", "推荐")
+            state.novel.loadNovelBrowse("", "推荐")
 
         }
 
@@ -157,9 +157,9 @@ fun NovelBrowseScreen(state: AppState) {
 
             androidx.compose.material3.FilterChip(
 
-                selected = browsing && state.novelBrowseUrl.isBlank(),
+                selected = browsing && state.novel.browseUrl.isBlank(),
 
-                onClick = { scope.launch { state.loadNovelBrowse("", "推荐") } },
+                onClick = { scope.launch { state.novel.loadNovelBrowse("", "推荐") } },
 
                 label = { Text("推荐") },
 
@@ -169,9 +169,9 @@ fun NovelBrowseScreen(state: AppState) {
 
                 androidx.compose.material3.FilterChip(
 
-                    selected = browsing && state.novelBrowseUrl == category.url,
+                    selected = browsing && state.novel.browseUrl == category.url,
 
-                    onClick = { scope.launch { state.loadNovelBrowse(category.url, category.name) } },
+                    onClick = { scope.launch { state.novel.loadNovelBrowse(category.url, category.name) } },
 
                     label = { Text(category.name) },
 
@@ -189,7 +189,7 @@ fun NovelBrowseScreen(state: AppState) {
 
             Text(
 
-                text = if (browsing) "· ${state.novelBrowseTitle}" else "· 搜索「${state.searchBoxText}」",
+                text = if (browsing) "· ${state.novel.browseTitle}" else "· 搜索「${state.searchBoxText}」",
 
                 style = MaterialTheme.typography.labelMedium,
 
@@ -235,15 +235,15 @@ fun NovelBrowseScreen(state: AppState) {
         }
 
         when {
-            (state.novelBrowseLoading || state.novelLoading) && items.isEmpty() ->
+            (state.novel.browseLoading || state.novel.loading) && items.isEmpty() ->
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(strokeWidth = 2.dp)
                 }
 
             items.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
-                    text = if (state.novelBrowseHint.isNotBlank()) {
-                        state.novelBrowseHint
+                    text = if (state.novel.browseHint.isNotBlank()) {
+                        state.novel.browseHint
                     } else when {
                         else -> "这个分类没有内容（可能被反爬或站点改版）"
                     },
@@ -259,8 +259,8 @@ fun NovelBrowseScreen(state: AppState) {
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     items(items, key = { it.url }) { hit ->
-                        val cached = remember(hit.url, state.novelCacheVersion) { cachedOf(hit.url) }
-                        NovelRow(hit, cached) { scope.launch { state.openNovel(hit) } }
+                        val cached = remember(hit.url, state.novel.cacheVersion) { cachedOf(hit.url) }
+                        NovelRow(hit, cached) { scope.launch { state.novel.openNovel(hit) } }
                     }
                 }
             }
@@ -279,8 +279,8 @@ fun NovelBrowseScreen(state: AppState) {
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     items(items, key = { it.url }) { hit ->
-                        val cached = remember(hit.url, state.novelCacheVersion) { cachedOf(hit.url) }
-                        NovelCard(hit, cached) { scope.launch { state.openNovel(hit) } }
+                        val cached = remember(hit.url, state.novel.cacheVersion) { cachedOf(hit.url) }
+                        NovelCard(hit, cached) { scope.launch { state.novel.openNovel(hit) } }
                     }
                 }
             }
@@ -413,7 +413,7 @@ fun NovelDetailScreen(state: AppState, info: NovelInfo, onBack: () -> Unit) {
 
     val scope = rememberCoroutineScope()
 
-    val chapters = state.novelChapters
+    val chapters = state.novel.chapters
 
 
 
@@ -461,27 +461,27 @@ fun NovelDetailScreen(state: AppState, info: NovelInfo, onBack: () -> Unit) {
 
             }
 
-            val saved = remember(chapters, info.url, state.novelProgressMap) { state.novelSavedProgress(info.url) }
+            val saved = remember(chapters, info.url, state.novel.progressMap) { state.novel.novelSavedProgress(info.url) }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (saved != null) {
                     Button(
-                        enabled = chapters.isNotEmpty() && !state.novelContentLoading,
-                        onClick = { scope.launch { state.openNovelChapter(saved.first) } },
+                        enabled = chapters.isNotEmpty() && !state.novel.contentLoading,
+                        onClick = { scope.launch { state.novel.openNovelChapter(saved.first) } },
                     ) {
                         Text(
-                            if (state.novelContentLoading) "加载中…"
+                            if (state.novel.contentLoading) "加载中…"
                             else "继续阅读 · 第 ${saved.first + 1} 章 (${saved.second}%)",
                         )
                     }
                 } else {
                     Button(
-                        enabled = chapters.isNotEmpty() && !state.novelContentLoading,
-                        onClick = { scope.launch { state.openNovelChapter(0) } },
-                    ) { Text(if (state.novelContentLoading) "加载中…" else "开始阅读") }
+                        enabled = chapters.isNotEmpty() && !state.novel.contentLoading,
+                        onClick = { scope.launch { state.novel.openNovelChapter(0) } },
+                    ) { Text(if (state.novel.contentLoading) "加载中…" else "开始阅读") }
                 }
 
-                OutlinedButton(onClick = { state.toggleShelfNovel(info) }) {
+                OutlinedButton(onClick = { state.novel.toggleShelfNovel(info) }) {
                     Text(if (state.isOnShelf(info.url)) "✓ 已在书架" else "＋ 加入书架")
                 }
             }
@@ -490,37 +490,37 @@ fun NovelDetailScreen(state: AppState, info: NovelInfo, onBack: () -> Unit) {
 
             // 离线缓存
             androidx.compose.foundation.layout.FlowRow(verticalArrangement = Arrangement.spacedBy(6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-                if (state.novelCacheRunning) {
-                    OutlinedButton(onClick = { state.cancelNovelCache() }) { Text("取消缓存") }
+                if (state.novel.cacheRunning) {
+                    OutlinedButton(onClick = { state.novel.cancelNovelCache() }) { Text("取消缓存") }
                 } else {
-                    val hasPartial = state.novelCachedCount(info.url) > 0
-                    OutlinedButton(onClick = { scope.launch { state.cacheWholeNovel() } }) {
+                    val hasPartial = state.novel.novelCachedCount(info.url) > 0
+                    OutlinedButton(onClick = { scope.launch { state.novel.cacheWholeNovel() } }) {
                         Text(if (hasPartial) "继续缓存" else "缓存全本")
                     }
                 }
-                val cachedLabel = if (state.novelCacheRunning) {
-                    "已缓存 ${state.novelCacheDone} / ${state.novelCacheTotal} 章"
+                val cachedLabel = if (state.novel.cacheRunning) {
+                    "已缓存 ${state.novel.cacheDone} / ${state.novel.cacheTotal} 章"
                 } else {
-                    "已缓存 ${state.novelCachedCount(info.url)} / ${chapters.size} 章"
+                    "已缓存 ${state.novel.novelCachedCount(info.url)} / ${chapters.size} 章"
                 }
                 Text(
                     text = cachedLabel,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                OutlinedButton(onClick = { state.clearNovelCache() }) { Text("清除缓存") }
-                OutlinedButton(onClick = { state.exportNovelTxt(info) }) { Text("导出 TXT") }
+                OutlinedButton(onClick = { state.novel.clearNovelCache() }) { Text("清除缓存") }
+                OutlinedButton(onClick = { state.novel.exportNovelTxt(info) }) { Text("导出 TXT") }
             }
-            if (state.novelCacheRunning) {
-                val total = state.novelCacheTotal.coerceAtLeast(1)
+            if (state.novel.cacheRunning) {
+                val total = state.novel.cacheTotal.coerceAtLeast(1)
                 androidx.compose.material3.LinearProgressIndicator(
-                    progress = { (state.novelCacheDone.toFloat() / total).coerceIn(0f, 1f) },
+                    progress = { (state.novel.cacheDone.toFloat() / total).coerceIn(0f, 1f) },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
-            if (state.novelCacheProgress.isNotBlank()) {
+            if (state.novel.cacheProgress.isNotBlank()) {
                 Text(
-                    text = state.novelCacheProgress,
+                    text = state.novel.cacheProgress,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                 )
@@ -603,7 +603,7 @@ fun NovelDetailScreen(state: AppState, info: NovelInfo, onBack: () -> Unit) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable { scope.launch { state.openNovelChapter(index) } }
+                                        .clickable { scope.launch { state.novel.openNovelChapter(index) } }
                                         .padding(horizontal = 20.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
@@ -614,7 +614,7 @@ fun NovelDetailScreen(state: AppState, info: NovelInfo, onBack: () -> Unit) {
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f),
                                     )
-                                    if (index in state.novelCachedIndexes) {
+                                    if (index in state.novel.cachedIndexes) {
                                         Text(
                                             text = "已缓存",
                                             style = MaterialTheme.typography.labelSmall,
@@ -670,7 +670,7 @@ fun NovelReaderScreen(state: AppState, reader: Screen.NovelReader) {
 
 
 
-    val paper = when (state.novelTheme) {
+    val paper = when (state.novel.theme) {
 
         com.zycomic.app.desktop.NovelTheme.PAPER -> Color(0xFFFAF6EF) to Color(0xFF2B2B2B)
 
@@ -691,11 +691,11 @@ fun NovelReaderScreen(state: AppState, reader: Screen.NovelReader) {
 
     // 章节内进度：滚动停止 600ms 后落盘；同章重进则恢复上次位置
 
-    LaunchedEffect(reader.index, state.novelContent) {
+    LaunchedEffect(reader.index, state.novel.content) {
 
         scroll.scrollTo(0)
 
-        if (state.novelResumeFraction > 0f) {
+        if (state.novel.resumeFraction > 0f) {
 
             val max = kotlinx.coroutines.withTimeoutOrNull(1500) {
 
@@ -703,7 +703,7 @@ fun NovelReaderScreen(state: AppState, reader: Screen.NovelReader) {
 
             }
 
-            if (max != null) scroll.scrollTo((max * state.novelResumeFraction).toInt())
+            if (max != null) scroll.scrollTo((max * state.novel.resumeFraction).toInt())
 
         }
 
@@ -715,7 +715,7 @@ fun NovelReaderScreen(state: AppState, reader: Screen.NovelReader) {
 
                 val maxValue = scroll.maxValue
 
-                if (maxValue > 0) state.saveNovelFraction(value.toFloat() / maxValue)
+                if (maxValue > 0) state.novel.saveNovelFraction(value.toFloat() / maxValue)
 
             }
 
@@ -742,20 +742,20 @@ fun NovelReaderScreen(state: AppState, reader: Screen.NovelReader) {
                     TextButton(onClick = {
                         // 退出前把当前滚动比例写进进度，避免 600ms 防抖窗口丢进度
                         val max = scroll.maxValue
-                        if (max > 0) state.saveNovelFraction(scroll.value.toFloat() / max)
+                        if (max > 0) state.novel.saveNovelFraction(scroll.value.toFloat() / max)
                         state.back()
                     }) { Text("← 退出", color = Color.White) }
 
                     TextButton(onClick = {
                         val max = scroll.maxValue
-                        if (max > 0) state.saveNovelFraction(scroll.value.toFloat() / max)
-                        scope.launch { state.novelStep(-1) }
+                        if (max > 0) state.novel.saveNovelFraction(scroll.value.toFloat() / max)
+                        scope.launch { state.novel.novelStep(-1) }
                     }) { Text("上一章", color = Color.White) }
 
                     TextButton(onClick = {
                         val max = scroll.maxValue
-                        if (max > 0) state.saveNovelFraction(scroll.value.toFloat() / max)
-                        scope.launch { state.novelStep(1) }
+                        if (max > 0) state.novel.saveNovelFraction(scroll.value.toFloat() / max)
+                        scope.launch { state.novel.novelStep(1) }
                     }) { Text("下一章", color = Color.White) }
 
                     Text(
@@ -772,22 +772,22 @@ fun NovelReaderScreen(state: AppState, reader: Screen.NovelReader) {
 
                     )
 
-                    Text(progress, color = Color(0xFFBFC9D9), style = MaterialTheme.typography.labelSmall)
+                    Text(progress, color = ReaderPalette.hint, style = MaterialTheme.typography.labelSmall)
 
                     val chapterUrlNow = chapters.getOrNull(reader.index)?.url.orEmpty()
-                    val markedNow = state.novelBookmarkFor(reader.info.url, chapterUrlNow) != null
-                    TextButton(onClick = { state.toggleNovelBookmark(reader) }) {
+                    val markedNow = state.novel.novelBookmarkFor(reader.info.url, chapterUrlNow) != null
+                    TextButton(onClick = { state.novel.toggleNovelBookmark(reader) }) {
                         Text(
                             if (markedNow) "★ 已标记" else "☆ 书签",
-                            color = if (markedNow) Color(0xFFFFC15E) else Color(0xFF9FD7FF),
+                            color = if (markedNow) ReaderPalette.active else ReaderPalette.action,
                         )
                     }
 
-                    TextButton(onClick = { showToc = true }) { Text("目录", color = Color(0xFF9FD7FF)) }
+                    TextButton(onClick = { showToc = true }) { Text("目录", color = ReaderPalette.action) }
 
-                    TextButton(onClick = { showTypo = true }) { Text("排版", color = Color(0xFF9FD7FF)) }
+                    TextButton(onClick = { showTypo = true }) { Text("排版", color = ReaderPalette.action) }
 
-                    TextButton(onClick = { immersive = true }) { Text("沉浸", color = Color(0xFF9FD7FF)) }
+                    TextButton(onClick = { immersive = true }) { Text("沉浸", color = ReaderPalette.action) }
 
                 }
 
@@ -799,7 +799,7 @@ fun NovelReaderScreen(state: AppState, reader: Screen.NovelReader) {
 
         Box(Modifier.fillMaxSize().background(bgColor)) {
 
-            if (state.novelContentLoading) {
+            if (state.novel.contentLoading) {
 
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
 
@@ -817,7 +817,7 @@ fun NovelReaderScreen(state: AppState, reader: Screen.NovelReader) {
 
                         .verticalScroll(scroll)
 
-                        .padding(horizontal = state.novelMargin.dp, vertical = 24.dp),
+                        .padding(horizontal = state.novel.margin.dp, vertical = 24.dp),
 
                 ) {
 
@@ -833,17 +833,17 @@ fun NovelReaderScreen(state: AppState, reader: Screen.NovelReader) {
 
                     )
 
-                    state.novelContent.split("\n\n").forEach { paragraph ->
+                    state.novel.content.split("\n\n").forEach { paragraph ->
 
                         Text(
 
                             text = paragraph,
 
-                            fontSize = state.novelFontSize.sp,
+                            fontSize = state.novel.fontSize.sp,
 
-                            lineHeight = (state.novelFontSize * state.novelLineHeight).sp,
+                            lineHeight = (state.novel.fontSize * state.novel.lineHeight).sp,
 
-                            fontFamily = if (state.novelSerif) FontFamily.Serif else FontFamily.SansSerif,
+                            fontFamily = if (state.novel.serif) FontFamily.Serif else FontFamily.SansSerif,
 
                             color = fgColor,
 
@@ -857,9 +857,9 @@ fun NovelReaderScreen(state: AppState, reader: Screen.NovelReader) {
 
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
 
-                        OutlinedButton(onClick = { scope.launch { state.novelStep(-1) } }) { Text("上一章") }
+                        OutlinedButton(onClick = { scope.launch { state.novel.novelStep(-1) } }) { Text("上一章") }
 
-                        OutlinedButton(onClick = { scope.launch { state.novelStep(1) } }) { Text("下一章") }
+                        OutlinedButton(onClick = { scope.launch { state.novel.novelStep(1) } }) { Text("下一章") }
 
                     }
 
@@ -935,7 +935,7 @@ fun NovelReaderScreen(state: AppState, reader: Screen.NovelReader) {
 
                             val index = chapters.indexOf(chapter)
 
-                            val current = index == state.novelChapterIndex
+                            val current = index == state.novel.chapterIndex
 
                             Text(
 
@@ -957,7 +957,7 @@ fun NovelReaderScreen(state: AppState, reader: Screen.NovelReader) {
 
                                         showToc = false
 
-                                        scope.launch { state.openNovelChapter(index) }
+                                        scope.launch { state.novel.openNovelChapter(index) }
 
                                     }
 
@@ -995,25 +995,25 @@ fun NovelReaderScreen(state: AppState, reader: Screen.NovelReader) {
 
 
 
-                    Text("字号：${state.novelFontSize}sp", style = MaterialTheme.typography.labelMedium)
+                    Text("字号：${state.novel.fontSize}sp", style = MaterialTheme.typography.labelMedium)
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
 
-                        OutlinedButton(onClick = { state.switchNovelFontSize(-2) }) { Text("A-") }
+                        OutlinedButton(onClick = { state.novel.switchNovelFontSize(-2) }) { Text("A-") }
 
-                        OutlinedButton(onClick = { state.switchNovelFontSize(2) }) { Text("A+") }
+                        OutlinedButton(onClick = { state.novel.switchNovelFontSize(2) }) { Text("A+") }
 
                     }
 
 
 
-                    Text("行距：${"%.1f".format(state.novelLineHeight)}", style = MaterialTheme.typography.labelMedium)
+                    Text("行距：${"%.1f".format(state.novel.lineHeight)}", style = MaterialTheme.typography.labelMedium)
 
                     androidx.compose.material3.Slider(
 
-                        value = state.novelLineHeight,
+                        value = state.novel.lineHeight,
 
-                        onValueChange = { state.switchNovelLineHeight(it) },
+                        onValueChange = { state.novel.switchNovelLineHeight(it) },
 
                         valueRange = 1.2f..2.6f,
 
@@ -1021,13 +1021,13 @@ fun NovelReaderScreen(state: AppState, reader: Screen.NovelReader) {
 
 
 
-                    Text("左右边距：${state.novelMargin}dp", style = MaterialTheme.typography.labelMedium)
+                    Text("左右边距：${state.novel.margin}dp", style = MaterialTheme.typography.labelMedium)
 
                     androidx.compose.material3.Slider(
 
-                        value = state.novelMargin.toFloat(),
+                        value = state.novel.margin.toFloat(),
 
-                        onValueChange = { state.switchNovelMargin(it.toInt()) },
+                        onValueChange = { state.novel.switchNovelMargin(it.toInt()) },
 
                         valueRange = 8f..80f,
 
@@ -1051,9 +1051,9 @@ fun NovelReaderScreen(state: AppState, reader: Screen.NovelReader) {
 
                             androidx.compose.material3.FilterChip(
 
-                                selected = state.novelTheme == theme,
+                                selected = state.novel.theme == theme,
 
-                                onClick = { state.switchNovelTheme(theme) },
+                                onClick = { state.novel.switchNovelTheme(theme) },
 
                                 label = { Text(label) },
 
@@ -1069,9 +1069,9 @@ fun NovelReaderScreen(state: AppState, reader: Screen.NovelReader) {
 
                         androidx.compose.material3.FilterChip(
 
-                            selected = state.novelSerif,
+                            selected = state.novel.serif,
 
-                            onClick = { state.switchNovelSerif(true) },
+                            onClick = { state.novel.switchNovelSerif(true) },
 
                             label = { Text("宋体") },
 
@@ -1079,9 +1079,9 @@ fun NovelReaderScreen(state: AppState, reader: Screen.NovelReader) {
 
                         androidx.compose.material3.FilterChip(
 
-                            selected = !state.novelSerif,
+                            selected = !state.novel.serif,
 
-                            onClick = { state.switchNovelSerif(false) },
+                            onClick = { state.novel.switchNovelSerif(false) },
 
                             label = { Text("黑体") },
 

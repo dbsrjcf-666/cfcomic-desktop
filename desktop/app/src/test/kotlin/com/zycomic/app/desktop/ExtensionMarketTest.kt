@@ -98,4 +98,34 @@ class ExtensionMarketTest {
         assertTrue(ExtensionMarket.isInstalled(entry, setOf("mangakakalot")))
         assertFalse(ExtensionMarket.isInstalled(entry, setOf("other")))
     }
+
+    @Test
+    fun `镜像返回网页而不是压缩包能被拦住`() {
+        assertTrue(ExtensionMarket.looksLikeArchive(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x00)))
+        val html = "<html><body>502 Bad Gateway</body></html>".toByteArray()
+        assertFalse(ExtensionMarket.looksLikeArchive(html), "网页不是扩展包")
+        assertFalse(ExtensionMarket.looksLikeArchive(ByteArray(0)))
+        assertFalse(ExtensionMarket.looksLikeArchive(byteArrayOf(0x50, 0x4B, 0x01, 0x02, 0x03)))
+    }
+
+    @Test
+    fun `从已装文件名解析版本号并按段比较`() {
+        assertEquals("1.6.28", ExtensionMarket.installedVersion("tachiyomi-en.mangakakalot-v1.6.28.jar"))
+        assertEquals(null, ExtensionMarket.installedVersion("badname.jar"))
+        assertTrue(ExtensionMarket.compareVersions("1.10.0", "1.9.0") > 0, "按数字段比而不是字符串比")
+        assertTrue(ExtensionMarket.compareVersions("1.0", "1.0.0") == 0)
+        assertTrue(ExtensionMarket.compareVersions("1.6.28", "1.6.30") < 0)
+    }
+
+    @Test
+    fun `已装目录能认出本地版本`() {
+        val entry = ExtensionMarket.parseIndex(sample).first()
+        val dir = java.nio.file.Files.createTempDirectory("zy-ext")
+        java.nio.file.Files.write(
+            dir.resolve("tachiyomi-en.mangakakalot-v1.6.28.jar"),
+            byteArrayOf(0x50, 0x4B, 0x03, 0x04),
+        )
+        assertEquals("1.6.28", ExtensionMarket.localVersionOf(entry, dir))
+        assertTrue(ExtensionMarket.compareVersions("1.6.29", ExtensionMarket.localVersionOf(entry, dir)!!) > 0)
+    }
 }

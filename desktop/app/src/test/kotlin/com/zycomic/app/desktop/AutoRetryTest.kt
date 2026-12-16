@@ -23,15 +23,15 @@ class AutoRetryTest {
 
     @Test
     fun `小说缓存默认开启自动续传`() {
-        assertTrue(newState().novelCacheAutoResume)
+        assertTrue(newState().novel.cacheAutoResume)
     }
 
     @Test
     fun `自动续传开关可以持久化`() {
         val state = newState()
-        state.switchNovelCacheAutoResume(false)
-        assertTrue(!state.novelCacheAutoResume)
-        state.switchNovelCacheAutoResume(true)
-        assertTrue(state.novelCacheAutoResume)
+        state.novel.switchNovelCacheAutoResume(false)
+        assertTrue(!state.novel.cacheAutoResume)
+        state.novel.switchNovelCacheAutoResume(true)
+        assertTrue(state.novel.cacheAutoResume)
     }
 }

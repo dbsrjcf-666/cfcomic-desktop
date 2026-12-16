@@ -51,15 +51,15 @@ fun NovelSettingsScreen(state: AppState) {
         Text("书源", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
 
         // 书源列表：内置笔趣阁 + 用户导入
-        state.novelRules.forEachIndexed { index, rule ->
+        state.novel.rules.forEachIndexed { index, rule ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 androidx.compose.material3.RadioButton(
-                    selected = index == state.activeNovelRuleIndex,
-                    onClick = { state.selectNovelRule(index) },
+                    selected = index == state.novel.activeRuleIndex,
+                    onClick = { state.novel.selectNovelRule(index) },
                 )
                 Column(Modifier.weight(1f)) {
                     Text(
@@ -73,7 +73,7 @@ fun NovelSettingsScreen(state: AppState) {
                     )
                 }
                 if (!rule.builtin) {
-                    OutlinedButton(onClick = { state.removeNovelRule(index) }) { Text("删除") }
+                    OutlinedButton(onClick = { state.novel.removeNovelRule(index) }) { Text("删除") }
                 }
             }
         }
@@ -81,13 +81,13 @@ fun NovelSettingsScreen(state: AppState) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedButton(onClick = { showImport = true }) { Text("粘贴书源") }
             OutlinedButton(onClick = { showUrlImport = true }) { Text("从 URL 导入") }
-            OutlinedButton(onClick = { pickLocalBook(onPicked = { path -> scope.launch { state.importLocalNovel(path) } }) }) {
+            OutlinedButton(onClick = { pickLocalBook(onPicked = { path -> scope.launch { state.novel.importLocalNovel(path) } }) }) {
                 Text("导入 TXT / EPUB")
             }
-            OutlinedButton(onClick = { scope.launch { state.testNovelSource() } }) { Text("测试书源") }
+            OutlinedButton(onClick = { scope.launch { state.novel.testNovelSource() } }) { Text("测试书源") }
         }
         Text(
-            text = state.novelTestResult.ifBlank { "书源规则是 JSON，可粘贴任意站点配置" },
+            text = state.novel.testResult.ifBlank { "书源规则是 JSON，可粘贴任意站点配置" },
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -95,24 +95,24 @@ fun NovelSettingsScreen(state: AppState) {
         Spacer(Modifier.height(6.dp))
         Text("阅读排版", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
 
-        Text("字号：${state.novelFontSize}sp", style = MaterialTheme.typography.labelMedium)
+        Text("字号：${state.novel.fontSize}sp", style = MaterialTheme.typography.labelMedium)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { state.switchNovelFontSize(-2) }) { Text("A-") }
-            OutlinedButton(onClick = { state.switchNovelFontSize(2) }) { Text("A+") }
+            OutlinedButton(onClick = { state.novel.switchNovelFontSize(-2) }) { Text("A-") }
+            OutlinedButton(onClick = { state.novel.switchNovelFontSize(2) }) { Text("A+") }
         }
 
-        Text("行距：${"%.1f".format(state.novelLineHeight)}", style = MaterialTheme.typography.labelMedium)
+        Text("行距：${"%.1f".format(state.novel.lineHeight)}", style = MaterialTheme.typography.labelMedium)
         Slider(
-            value = state.novelLineHeight,
-            onValueChange = { state.switchNovelLineHeight(it) },
+            value = state.novel.lineHeight,
+            onValueChange = { state.novel.switchNovelLineHeight(it) },
             valueRange = 1.2f..2.6f,
             modifier = Modifier.width(320.dp),
         )
 
-        Text("左右边距：${state.novelMargin}dp", style = MaterialTheme.typography.labelMedium)
+        Text("左右边距：${state.novel.margin}dp", style = MaterialTheme.typography.labelMedium)
         Slider(
-            value = state.novelMargin.toFloat(),
-            onValueChange = { state.switchNovelMargin(it.toInt()) },
+            value = state.novel.margin.toFloat(),
+            onValueChange = { state.novel.switchNovelMargin(it.toInt()) },
             valueRange = 8f..80f,
             modifier = Modifier.width(320.dp),
         )
@@ -125,8 +125,8 @@ fun NovelSettingsScreen(state: AppState) {
                 NovelTheme.DARK to "夜间",
             ).forEach { (theme, label) ->
                 FilterChip(
-                    selected = state.novelTheme == theme,
-                    onClick = { state.switchNovelTheme(theme) },
+                    selected = state.novel.theme == theme,
+                    onClick = { state.novel.switchNovelTheme(theme) },
                     label = { Text(label) },
                 )
             }
@@ -134,8 +134,8 @@ fun NovelSettingsScreen(state: AppState) {
 
         Text("字体", style = MaterialTheme.typography.labelMedium)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(selected = state.novelSerif, onClick = { state.switchNovelSerif(true) }, label = { Text("宋体") })
-            FilterChip(selected = !state.novelSerif, onClick = { state.switchNovelSerif(false) }, label = { Text("黑体") })
+            FilterChip(selected = state.novel.serif, onClick = { state.novel.switchNovelSerif(true) }, label = { Text("宋体") })
+            FilterChip(selected = !state.novel.serif, onClick = { state.novel.switchNovelSerif(false) }, label = { Text("黑体") })
         }
 
         Spacer(Modifier.height(6.dp))
@@ -144,9 +144,9 @@ fun NovelSettingsScreen(state: AppState) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("限流后自动续传", style = MaterialTheme.typography.labelMedium)
             FilterChip(
-                selected = state.novelCacheAutoResume,
-                onClick = { state.switchNovelCacheAutoResume(!state.novelCacheAutoResume) },
-                label = { Text(if (state.novelCacheAutoResume) "开" else "关") },
+                selected = state.novel.cacheAutoResume,
+                onClick = { state.novel.switchNovelCacheAutoResume(!state.novel.cacheAutoResume) },
+                label = { Text(if (state.novel.cacheAutoResume) "开" else "关") },
             )
             Text(
                 text = "每 5 分钟自动重试，直到整本缓存完",
@@ -157,8 +157,8 @@ fun NovelSettingsScreen(state: AppState) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf(1, 2, 4, 6, 8).forEach { value ->
                 FilterChip(
-                    selected = state.novelCacheConcurrency == value,
-                    onClick = { state.switchNovelCacheConcurrency(value) },
+                    selected = state.novel.cacheConcurrency == value,
+                    onClick = { state.novel.switchNovelCacheConcurrency(value) },
                     label = { Text("$value 章") },
                 )
             }
@@ -193,7 +193,7 @@ fun NovelSettingsScreen(state: AppState) {
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = {
-                            val error = state.addNovelRule(importText)
+                            val error = state.novel.addNovelRule(importText)
                             if (error == null) {
                                 showImport = false
                                 importText = ""
@@ -231,16 +231,16 @@ fun NovelSettingsScreen(state: AppState) {
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            enabled = sourceUrl.isNotBlank() && !state.novelImporting,
-                            onClick = { scope.launch { state.importNovelRulesFromUrl(sourceUrl) } },
-                        ) { Text(if (state.novelImporting) "导入中…" else "开始导入") }
+                            enabled = sourceUrl.isNotBlank() && !state.novel.importing,
+                            onClick = { scope.launch { state.novel.importNovelRulesFromUrl(sourceUrl) } },
+                        ) { Text(if (state.novel.importing) "导入中…" else "开始导入") }
                         OutlinedButton(onClick = { showUrlImport = false }) { Text("关闭") }
                     }
-                    if (state.novelImportResult.isNotBlank()) {
+                    if (state.novel.importResult.isNotBlank()) {
                         Text(
-                            text = state.novelImportResult,
+                            text = state.novel.importResult,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (state.novelImportResult.startsWith("导入完成")) {
+                            color = if (state.novel.importResult.startsWith("导入完成")) {
                                 MaterialTheme.colorScheme.primary
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant

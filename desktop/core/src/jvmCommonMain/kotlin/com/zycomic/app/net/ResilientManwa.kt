@@ -18,6 +18,8 @@ class ResilientManwa(
     private val lines: List<String>,
     initialLine: String,
     private val onLineChange: (String) -> Unit = {},
+    /** 登录态 cookie：所有线路共用同一份会话。 */
+    private val cookieJar: ManwaCookieJar? = null,
 ) {
 
     var currentLine: String = initialLine
@@ -27,7 +29,10 @@ class ResilientManwa(
     var failovers: Int = 0
         private set
 
-    private fun api(): ManwaApi = ManwaApi(baseUrl = { currentLine })
+    private fun api(): ManwaApi = ManwaApi(
+        baseUrl = { currentLine },
+        client = ManwaClients.api(cookieJar = cookieJar),
+    )
 
     /**
      * 执行一次 API 调用；失败时换一条线路重试一次。

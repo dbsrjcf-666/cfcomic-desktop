@@ -34,6 +34,8 @@ fun DisplayBar(
     onColumnsChange: (Int) -> Unit,
     modifier: Modifier = Modifier,
     showColumns: Boolean = true,
+    /** 跟在后面的附加控件（书架用它把排序 chips 并进同一行，省一行高度）。 */
+    trailing: (@Composable () -> Unit)? = null,
 ) {
     FlowRow(
         modifier = modifier.fillMaxWidth(),
@@ -77,6 +79,7 @@ fun DisplayBar(
                 )
             }
         }
+        trailing?.invoke()
     }
 }
 

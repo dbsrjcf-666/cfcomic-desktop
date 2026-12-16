@@ -1,11 +1,11 @@
 # 用 WiX 生成带「是否创建桌面快捷方式」勾选项的 MSI。
 #
 # 用法：
-#   pwsh -NoProfile -File .\installer\wix\build-msi.ps1 [-Version 1.0.0] [-SkipBuild]
+#   pwsh -NoProfile -File .\installer\wix\build-msi.ps1 [-Version 1.34.0] [-SkipBuild]
 #
 # 产物：release\CFComic-<Version>.msi
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.34.0",
     [switch]$SkipBuild
 )
 
@@ -15,7 +15,10 @@ $wix = "D:\ZYcomic-harness\tools\wix"
 $appImage = Join-Path $proj "desktop\app\build\compose\binaries\main\app\CFComic"
 $outDir = Join-Path $proj "release"
 $work = Join-Path $proj "installer\wix\build"
-$icon = Join-Path $proj "desktop\app\build\compose\default-resources\1.12.2\default-icon-windows.ico"
+$icon = Join-Path $proj "installer\wix\cfcomic.ico"
+if (-not (Test-Path $icon)) {
+    $icon = Join-Path $proj "desktop\app\build\compose\default-resources\1.12.2\default-icon-windows.ico"
+}
 
 if (-not (Test-Path $wix)) { throw "找不到 WiX 工具目录：$wix" }
 

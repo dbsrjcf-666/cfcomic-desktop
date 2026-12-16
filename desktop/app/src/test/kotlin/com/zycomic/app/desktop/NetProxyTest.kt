@@ -61,4 +61,28 @@ class NetProxyTest {
         assertNotNull(NetProxy.selector("127.0.0.1:7890"))
         assertNull(NetProxy.selector(""))
     }
+
+    @Test
+    fun `图片客户端按代理缓存并复用`() {
+        val before = NetProxy.url
+        try {
+            NetProxy.url = ""
+            val a = com.zycomic.app.net.ManwaClients.image()
+            val b = com.zycomic.app.net.ManwaClients.image()
+            assertTrue(a === b, "同一代理设置下图片客户端应复用（否则每张图都要重新握手）")
+            val j1 = com.zycomic.app.net.JmClients.image()
+            val j2 = com.zycomic.app.net.JmClients.image()
+            assertTrue(j1 === j2, "JM 图片客户端也应复用")
+
+            // 改代理后必须重建，否则代理设置不生效
+            NetProxy.url = "127.0.0.1:7890"
+            val c = com.zycomic.app.net.ManwaClients.image()
+            assertTrue(a !== c, "换代理后应重建图片客户端")
+        } finally {
+            NetProxy.url = before
+            // 还原缓存，避免影响其它测试
+            com.zycomic.app.net.ManwaClients.image()
+            com.zycomic.app.net.JmClients.image()
+        }
+    }
 }

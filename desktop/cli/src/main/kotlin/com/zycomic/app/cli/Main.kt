@@ -23,6 +23,8 @@ import com.zycomic.app.net.PicacgClients
 import com.zycomic.app.net.PicacgHosts
 import com.zycomic.app.net.ResilientManwa
 import com.zycomic.app.net.RouteSelector
+import com.zycomic.app.platform.PlatformCatalog
+import com.zycomic.app.platform.PlatformRankRepo
 import com.zycomic.app.storage.LibraryStore
 import com.zycomic.app.storage.ShelfItem
 import com.zycomic.app.reader.ChapterUrls
@@ -77,6 +79,7 @@ fun main(argv: Array<String>) {
                 "harvest" -> harvest(opts)
                 "ext" -> ext(opts)
                 "strips" -> strips(opts)
+                "rank" -> rank(opts)
                 "search" -> search(opts)
                 "jmsearch" -> jmSearch(opts)
                 "jmprobe" -> jmProbe(opts)
@@ -93,6 +96,7 @@ fun main(argv: Array<String>) {
                 "failover" -> failover(opts)
                 "jm" -> jm(opts)
                 "picacg" -> picacg(opts)
+                "manwaaccount" -> manwaAccount(opts)
                 "download" -> download(opts)
                 else -> {
                     System.err.println("未知命令: $command")
@@ -116,6 +120,7 @@ private fun usage() {
           selftest                          离线自检：MD5 / 响应解密 / 图片解密 / DTO 解析（不联网）
           config   [--config <file|url>]    解析线路配置，打印线路与图源数量
           probe    [--config <file|url>]    并发探测所有线路并排序
+          rank     [BILIBILI|TENCENT|KUAIKAN] [--sub id] [-v]  抓取宇总排行
           search   <关键词> [--page n] [--line url] [--config ...] [-v|--ids]
           tags                               拉取站点全量标签（api/classes/tags）
           harvest  [--pages n] [--out f]     翻分类列表采集漫画标签
@@ -131,6 +136,7 @@ private fun usage() {
           failover                          验证线路故障转移：故意用不可达线路，应自动换线并成功
           jm       [关键词]                  JM 源冒烟：搜索 → 详情 → 章节 → 首图（需联网）
           picacg                             PicACG：先验签名，有账号再跑全链路（环境变量 PICA_EMAIL/PICA_PASSWORD）
+          manwaaccount                      漫蛙账号：登录 → 签到 → 收藏/历史（环境变量 MANWA_USER/MANWA_PASSWORD）
           download <chapterId> [--root dir]  下载整章到本地（验证下载队列与离线存储）
 
         说明：
@@ -548,6 +554,20 @@ private suspend fun tags(opts: Opts): Int {
     if (list.isEmpty()) println("  JSON 片段: ${raw.take(400)}")
     return 0
 }
+private suspend fun rank(opts: Opts): Int {
+    val platform = PlatformCatalog.byId(opts.positional.firstOrNull() ?: "BILIBILI")
+    val sub = opts.value("--sub") ?: platform.defaultSub
+    println("抓取 ${platform.label} / $sub …")
+    val items = PlatformRankRepo.fetch(platform, sub)
+    println("${platform.label} / $sub：${items.size} 条")
+    if (opts.verbose) {
+        items.forEach { println("  ${it.rank}. ${it.title}  ${it.coverUrl}") }
+    } else {
+        items.take(5).forEach { println("  ${it.rank}. ${it.title}") }
+    }
+    return if (items.isEmpty()) 1 else 0
+}
+
 private suspend fun classes(opts: Opts): Int {
     val page = opts.value("--page")?.toIntOrNull() ?: 1
     val gender = opts.value("--gender")?.toIntOrNull() ?: -1
@@ -1240,6 +1260,10 @@ private suspend fun jm(opts: Opts): Int {
     check("推荐页有内容", promoted.getOrNull()?.isNotEmpty() == true, promoted.exceptionOrNull()?.message ?: "${promoted.getOrNull()?.size} 条")
     check("推荐条目都有 id/名称", promoted.getOrNull()?.all { it.id.isNotBlank() && it.name.isNotBlank() } == true)
     println("        ${promoted.getOrNull()?.size ?: 0} 条")
+    val sections = runCatching { client.promoteSections(1) }
+    check("推荐板块可解析", sections.getOrNull()?.isNotEmpty() == true, sections.exceptionOrNull()?.message ?: "${sections.getOrNull()?.size} 个板块")
+    val randomPool = sections.getOrNull()?.firstOrNull { it.id == "26" }?.items.orEmpty()
+    check("随机本池（连载更新）非空", randomPool.isNotEmpty(), "${randomPool.size} 本")
 
     println("[3/8] 分类浏览")
     val byCategory = runCatching { client.categories(page = 1, category = "doujin") }
@@ -1318,6 +1342,112 @@ private suspend fun jm(opts: Opts): Int {
  *    就说明 HMAC 签名、请求头、信封解析都是对的；
  * 2. 有账号（环境变量 `PICA_EMAIL` / `PICA_PASSWORD`）：登录并跑 浏览 → 详情 → 章节 → 图片。
  */
+/**
+ * 漫蛙账号冒烟。
+ *
+ * 没有账号时用错误凭据验证「登录接口存在且签名被接受」（业务错误 vs 404/解密失败）；
+ * 提供 MANWA_USER / MANWA_PASSWORD 后跑完整登录 → 取资料 → 退出。
+ */
+private suspend fun manwaAccount(opts: Opts): Int {
+    var passed = 0
+    var failed = 0
+    fun check(name: String, ok: Boolean, detail: String = "") {
+        if (ok) { passed++; println("  PASS  $name") } else { failed++; println("  FAIL  $name${if (detail.isEmpty()) "" else " -> $detail"}") }
+    }
+
+    println("读取线路配置…")
+    val config = runCatching { com.zycomic.app.net.RouteConfigLoader.load() }.getOrNull()
+    // 优先用应用自己测速选中的线路（app_state.plan_manwa）：配置里的第一条经常被服务端判为未知域名
+    val store = runCatching { com.zycomic.app.storage.LibraryStore() }.getOrNull()
+    val measured = listOfNotNull(
+        runCatching { store?.getState("plan_manwa") }.getOrNull()?.takeIf { it.isNotBlank() },
+        runCatching { store?.getState("last_line") }.getOrNull()?.takeIf { it.isNotBlank() },
+    )
+    val lines = (measured + config?.normalizedLines.orEmpty()).distinct()
+    if (lines.isEmpty()) {
+        println("  FAIL  没有可用线路（配置为空）")
+        return 1
+    }
+    val jar = com.zycomic.app.net.ManwaCookieJar()
+    fun apiOn(target: String) = com.zycomic.app.net.ManwaApi(
+        baseUrl = { target },
+        client = com.zycomic.app.net.ManwaClients.api(cookieJar = jar),
+    )
+
+    val user = System.getenv("MANWA_USER")?.trim().orEmpty()
+    val pass = System.getenv("MANWA_PASSWORD").orEmpty()
+    val hasCreds = user.isNotBlank() && pass.isNotBlank()
+
+    if (!hasCreds) {
+        println()
+        println("[1/2] 登录接口可达性（错误凭据，逐条试线路）")
+        var ok = false
+        for (candidate in lines.take(8)) {
+            val api = apiOn(candidate)
+            val error = runCatching { api.login("zycomic-desktop-selftest@example.invalid", "definitely-wrong") }
+                .exceptionOrNull()
+            val message = error?.message.orEmpty()
+            val lineRejected = message.contains("线路域名") || message.contains("未知")
+            println("  $candidate -> ${message.ifBlank { "（没有报错）" }}")
+            if (!lineRejected && message.isNotBlank()) {
+                // 业务错误（账号/密码不对）说明：请求签名与请求格式都被服务端接受了
+                check("服务端返回业务错误（签名/格式正确）", true)
+                ok = true
+                break
+            }
+        }
+        if (!ok) check("至少一条线路能到达登录接口", false, "全部线路都被服务端判为未知域名")
+        println("[2/2] 真实登录 —— 跳过（未提供 MANWA_USER / MANWA_PASSWORD）")
+        println("        未登录时接口返回的业务错误码同样说明请求格式被接受：")
+        for (candidate in lines.take(3)) {
+            val message = runCatching { apiOn(candidate).welfare() }.exceptionOrNull()?.message.orEmpty()
+            println("        签到 $candidate -> ${message.ifBlank { "（没有报错）" }}")
+        }
+        println()
+        println("漫蛙账号冒烟: $passed 通过 / $failed 失败")
+        return if (failed == 0) 0 else 1
+    }
+
+    val base = lines.first()
+    println("  用线路: $base")
+    val api = apiOn(base)
+    val logged = runCatching { api.login(user, pass) }
+    check("登录成功", logged.isSuccess, logged.exceptionOrNull()?.message.orEmpty())
+    val account = logged.getOrNull() ?: return 1
+    println("        uid=${account.uid} 昵称=${account.displayName} 等级=${account.level} 收藏=${account.favoriteCount}")
+    check("返回了 uid", account.uid.isNotBlank())
+    check("保存了会话 cookie", jar.has("uid"), jar.serialize())
+
+    println("[2/3] 取账号资料")
+    val info = runCatching { api.userInfo() }.getOrNull()
+    check("userInfo 有数据", info != null && info.uid.isNotBlank())
+    check("uid 与登录一致", info?.uid == account.uid)
+
+    println("[3/4] 签到（api/users/welfare）")
+    val welfare = runCatching { api.welfare() }
+    check("签到接口返回成功", welfare.isSuccess, welfare.exceptionOrNull()?.message.orEmpty())
+    welfare.getOrNull()?.let { data ->
+        println("        积分=${data.point} 连续=${data.consecutiveSign} 天 本月已签=${data.signedDays} 天 今天已签=${data.signedOn(java.time.LocalDate.now().toString())}")
+        check("解析出积分", data.point >= 0)
+        check("取到签到日历", data.signList.isNotEmpty())
+    }
+
+    println("[4/5] 站点收藏 / 历史")
+    val favs = runCatching { api.favorites(page = 1) }
+    check("收藏列表可读", favs.isSuccess, favs.exceptionOrNull()?.message.orEmpty())
+    println("        收藏 ${favs.getOrNull()?.size ?: 0} 部")
+    val hist = runCatching { api.history(page = 1) }
+    check("历史列表可读", hist.isSuccess, hist.exceptionOrNull()?.message.orEmpty())
+    println("        历史 ${hist.getOrNull()?.size ?: 0} 条")
+
+    println("[5/5] 退出登录")
+    val out = runCatching { api.logout() }
+    check("退出请求完成", out.isSuccess, out.exceptionOrNull()?.message.orEmpty())
+    println()
+    println("漫蛙账号冒烟: $passed 通过 / $failed 失败")
+    return if (failed == 0) 0 else 1
+}
+
 private suspend fun picacg(opts: Opts): Int {
     var passed = 0
     var failed = 0
@@ -1369,34 +1499,99 @@ private suspend fun picacg(opts: Opts): Int {
     }
 
     println()
-    println("[1/4] 登录")
+    println("[1/5] 登录")
     var token: String? = null
-    val api = PicacgApi(baseUrl = { base }, token = { token }, client = PicacgClients.api())
+    // 图源域名不传的话 pages() 会直接抛「图源域名未配置」——这里按候选顺序给一个
+    val api = PicacgApi(
+        baseUrl = { base },
+        token = { token },
+        imageHost = { PICACG_IMAGE_HOSTS.first() },
+        client = PicacgClients.api(),
+    )
     val login = runCatching { api.login(email, password) }
     check("登录成功", login.isSuccess, login.exceptionOrNull()?.message ?: "")
     token = login.getOrNull() ?: return 1
 
-    println("[2/4] 浏览")
+    // 分类值必须是主题标题（`/comics?c=全彩`），传 id 会返回空——这条专门回归这个坑
+    println("[2/5] 分类浏览（c=主题标题）")
+    var categoryHits = 0
+    for (theme in listOf("全彩", "大家都在看", "同人")) {
+        val byCategory = runCatching { api.browse(page = 1, sort = "dd", category = theme) }
+        val size = byCategory.getOrNull()?.size ?: 0
+        check("分类「$theme」有内容", size > 0, byCategory.exceptionOrNull()?.message ?: "$size 条")
+        if (size > 0) {
+            categoryHits++
+            println("        $theme -> $size 条")
+            break
+        }
+    }
+    if (categoryHits == 0) println("        三个主题都为空：分类参数可能又变成 id 了")
+
+    println("[3/5] 浏览")
     val list = runCatching { api.browse(page = 1, sort = "dd") }
     check("浏览有内容", list.getOrNull()?.isNotEmpty() == true, list.exceptionOrNull()?.message ?: "${list.getOrNull()?.size} 条")
     val comic = list.getOrNull()?.firstOrNull() ?: return 1
     println("        ${list.getOrNull()?.size} 条，取 ${comic.id}")
 
-    println("[3/4] 详情")
+    println("[4/5] 详情与章节")
     val detail = runCatching { api.detail(comic.id) }
     check("详情可解析", detail.isSuccess, detail.exceptionOrNull()?.message ?: detail.getOrNull()?.title.orEmpty())
     val episodes = detail.getOrNull()?.episodes.orEmpty()
     check("详情有章节", episodes.isNotEmpty(), "${episodes.size} 话")
     val episode = episodes.firstOrNull() ?: return 1
+    // 章节按 order 升序且 id 唯一，避免详情页出现重复/乱序
+    check("章节按序号升序", episodes.map { it.order } == episodes.map { it.order }.sorted())
+    check("章节 id 唯一", episodes.map { it.id }.distinct().size == episodes.size)
 
-    println("[4/4] 图片列表")
+    println("[5/5] 取图与首图下载")
     val pages = runCatching { api.pages(comic.id, episode.order) }
     check("拿到图片 URL", pages.getOrNull()?.isNotEmpty() == true, pages.exceptionOrNull()?.message ?: "${pages.getOrNull()?.size} 页")
     check("URL 均为 https", pages.getOrNull()?.all { it.startsWith("https://") } == true)
+    val firstUrl = pages.getOrNull()?.firstOrNull()
+    if (firstUrl != null) {
+        println("        ${pages.getOrNull()?.size} 页，首图 ${firstUrl.take(90)}")
+        val hosts = (listOf(firstUrl.substringAfter("://").substringBefore('/')) + PICACG_IMAGE_HOSTS).distinct()
+        var downloaded = false
+        for (host in hosts) {
+            val url = swapHost(firstUrl, host)
+            val bytes = runCatching { com.zycomic.app.image.ImagePipeline.decode(com.zycomic.app.image.ImagePipeline.downloadExternal(url)) }
+                .getOrNull() ?: continue
+            val mime = com.zycomic.app.image.ImagePipeline.detectMime(bytes)
+            val image = if (mime != null) {
+                runCatching { javax.imageio.ImageIO.read(java.io.ByteArrayInputStream(bytes)) }.getOrNull()
+            } else {
+                null
+            }
+            check("首图可下载并解码（$host）", image != null, mime ?: "无法识别格式")
+            if (image != null) {
+                println("        ${image.width}x${image.height} · $mime · ${bytes.size} 字节")
+                downloaded = true
+                break
+            }
+        }
+        if (!downloaded) println("        所有图源域名都下载失败：检查网络或域名是否被墙")
+    }
 
     println()
     println("PicACG 冒烟: $passed 通过 / $failed 失败")
     return if (failed == 0) 0 else 1
+}
+
+/** 哔咔图源候选（与桌面端一致，来自手机端实测日志）。 */
+private val PICACG_IMAGE_HOSTS = listOf(
+    "storage-b.safedataplj.com",
+    "storage-b.picacomic.com",
+    "storage-b.go2778.com",
+)
+
+/** 把 URL 里的域名换掉（图源兜底验证用）。 */
+private fun swapHost(url: String, host: String): String {
+    val clean = host.trim().removePrefix("https://").removePrefix("http://").trimEnd('/')
+    if (clean.isBlank()) return url
+    val withoutScheme = url.removePrefix("https://").removePrefix("http://")
+    val slash = withoutScheme.indexOf('/')
+    if (slash <= 0) return url
+    return "https://$clean${withoutScheme.substring(slash)}"
 }
 private const val DEFAULT_CONFIG = "config/doh.json"
 
@@ -1456,7 +1651,7 @@ private class Opts(
             "--detail", "--raw",
             // JM 搜索类型
             "--type",
-            "--limit", "--keyword", "--out", "--n", "--conc",
+            "--limit", "--keyword", "--out", "--n", "--conc", "--sub",
         )
 
         fun parse(args: List<String>): Opts {

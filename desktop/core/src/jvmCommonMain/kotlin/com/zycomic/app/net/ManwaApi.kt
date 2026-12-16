@@ -11,8 +11,10 @@ import com.zycomic.app.data.dto.SearchResponse
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -30,6 +32,125 @@ class ManwaApi(
     private val baseUrl: () -> String,
     private val client: OkHttpClient = ManwaClients.api(),
 ) {
+
+    // ---------- 账号 ----------
+
+    /**
+     * 登录。成功后服务端下发会话 cookie（`uid` 等），由 [ManwaCookieJar] 保存。
+     *
+     * @throws IOException 账号密码错误、需要验证码等；message 直接展示给用户
+     */
+    suspend fun login(username: String, password: String, captcha: String = ""): ManwaUser {
+        val body = buildJson(
+            "username" to username.trim(),
+            "password" to password,
+            "captcha" to captcha,
+        )
+        val resp = postJson("api/account/login", body)
+        val parsed = ZyJson.decodeFromString<com.zycomic.app.data.dto.ApiResponse<ManwaUser>>(resp)
+        if (parsed.code != 1) throw IOException(parsed.msg.ifBlank { "登录失败（code=${parsed.code}）" })
+        return parsed.data ?: throw IOException("登录成功但没有返回账号信息")
+    }
+
+    /** 当前登录用户资料；未登录/会话失效时返回 null。 */
+    suspend fun userInfo(): ManwaUser? {
+        val resp = runCatching { get<com.zycomic.app.data.dto.ApiResponse<ManwaUser>>("api/users/info") }
+            .getOrNull() ?: return null
+        return if (resp.code == 1) resp.data else null
+    }
+
+    /** 退出登录（服务端清理会话）；失败也不影响本地清理。 */
+    suspend fun logout() {
+        runCatching { postJson("api/account/logout", "{}") }
+    }
+
+    // ---------- 收藏 / 历史 ----------
+
+    /**
+     * 站点收藏列表（一页）。
+     *
+     * order=2 按收藏时间、order_type=0 降序（手机端默认值）。
+     */
+    suspend fun favorites(page: Int = 1, order: Int = 2, orderType: Int = 0): List<ManwaFavorite> {
+        val data = getData<com.zycomic.app.data.dto.ListData<ManwaFavorite>>(
+            "api/users/favorite",
+            listOf(
+                "page" to "$page",
+                "order" to "$order",
+                "order_type" to "$orderType",
+                "folder_id" to "0",
+                "isEnd" to "-1",
+                "isFullVersion" to "-1",
+                "showOnlyUpdated" to "-1",
+            ),
+            "读取收藏失败",
+        )
+        return data?.list.orEmpty()
+    }
+
+    /** 站点阅读历史（一页）。 */
+    suspend fun history(page: Int = 1): List<ManwaHistoryEntry> {
+        val data = getData<com.zycomic.app.data.dto.ListData<ManwaHistoryEntry>>(
+            "api/users/history",
+            listOf("page" to "$page"),
+            "读取历史失败",
+        )
+        return data?.list.orEmpty()
+    }
+
+    /**
+     * 收藏/取消收藏（单本）。
+     *
+     * @param add true=收藏，false=取消
+     */
+    suspend fun setFavorite(bookId: String, add: Boolean) {
+        val body = buildJson(
+            "id" to bookId,
+            "val" to if (add) "0" else "1",
+        )
+        val resp = postJson("api/detail/favorite", body)
+        val parsed = ZyJson.decodeFromString<com.zycomic.app.data.dto.ApiResponse<kotlinx.serialization.json.JsonElement>>(resp)
+        if (parsed.code != 1) throw IOException(parsed.msg.ifBlank { "收藏操作失败（code=${parsed.code}）" })
+    }
+
+    // ---------- 签到 ----------
+
+    /**
+     * 签到（调用即签到），并返回签到日历与积分。
+     *
+     * @param month 目标月份 1 号，格式 `yyyy-MM-01`；默认当前月（与手机端一致）
+     */
+    suspend fun welfare(month: String? = null): ManwaWelfareData {
+        val body = buildJson("date" to (month ?: currentMonthFirstDay()))
+        val json = postJson("api/users/welfare", body)
+        val parsed = ZyJson.decodeFromString<ApiResponse<kotlinx.serialization.json.JsonElement>>(json)
+        if (parsed.code != 1) throw IOException(parsed.msg.ifBlank { "签到失败（code=${parsed.code}）" })
+        // 未登录时服务端也会返回 code=0 + data=[]，所以先判 code 再解析 data
+        val data = parsed.data as? kotlinx.serialization.json.JsonObject
+            ?: return ManwaWelfareData()
+        return runCatching { ZyJson.decodeFromJsonElement(ManwaWelfareData.serializer(), data) }
+            .getOrElse { ManwaWelfareData() }
+    }
+
+    /**
+     * GET 一个 `{code,msg,data}` 信封并解析 `data`。
+     *
+     * 先判 `code` 再解析：未登录时服务端会把 `data` 回成 `[]`，
+     * 直接按对象解码会抛 JSON 解析错误，把真正的提示（"请先登录"）盖掉。
+     */
+    private suspend inline fun <reified T> getData(
+        path: String,
+        params: List<Pair<String, String>>,
+        fatal: String,
+    ): T? {
+        val parsed = ZyJson.decodeFromString<ApiResponse<kotlinx.serialization.json.JsonElement>>(rawGet(path, params))
+        if (parsed.code != 1) throw IOException(parsed.msg.ifBlank { "$fatal（code=${parsed.code}）" })
+        val obj = parsed.data as? kotlinx.serialization.json.JsonObject ?: return null
+        return ZyJson.decodeFromJsonElement(kotlinx.serialization.serializer<T>(), obj)
+    }
+
+    private fun currentMonthFirstDay(): String =
+        java.time.LocalDate.now().withDayOfMonth(1).toString()
 
     // ---------- 首页 ----------
 
@@ -139,6 +260,28 @@ class ManwaApi(
             body
         }
     }
+
+    /** POST JSON 并返回解密后的响应体（登录/登出走这里）。 */
+    private suspend fun postJson(path: String, json: String): String = withContext(Dispatchers.IO) {
+        val base = baseUrl().trimEnd('/')
+        val url = "$base/${path.trimStart('/')}".toHttpUrl()
+        val request = Request.Builder()
+            .url(url)
+            .post(json.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        client.newCall(request).execute().use { response ->
+            val body = response.body.string()
+            if (!response.isSuccessful) {
+                throw IOException("HTTP ${response.code} for $path: ${body.take(200)}")
+            }
+            body
+        }
+    }
+
+    private fun buildJson(vararg pairs: Pair<String, String>): String =
+        pairs.joinToString(prefix = "{", postfix = "}") { (k, v) ->
+            "\"$k\":\"${v.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+        }
 }
 
 /**
@@ -153,18 +296,31 @@ class ManwaApi(
  */
 object ManwaClients {
 
-    fun api(callTimeoutMs: Long = 20_000): OkHttpClient = OkHttpClient.Builder().applyProxy()
+    fun api(
+        callTimeoutMs: Long = 20_000,
+        cookieJar: okhttp3.CookieJar? = null,
+    ): OkHttpClient = OkHttpClient.Builder().applyProxy()
         .addInterceptor(ManwaInterceptor())
+        .apply { cookieJar?.let { cookieJar(it) } }
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
         .build()
 
-    fun image(): OkHttpClient = OkHttpClient.Builder().applyProxy()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .callTimeout(120, TimeUnit.SECONDS)
-        .build()
+    /**
+     * 图片客户端：连接超时压到 4 秒。
+     *
+     * 图源里混着已经不可达的域名时，8 秒的连接超时会让一张封面白等很久、还要再重试；
+     * 能连上的 CDN 通常 1 秒内就握手完成，4 秒足够。
+     */
+    fun image(): OkHttpClient = ImageClientPool.get("manwa-image") {
+        OkHttpClient.Builder().applyProxy()
+            .dispatcher(imageDispatcher())
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(45, TimeUnit.SECONDS)
+            .build()
+    }
 }
 /**
  * 漫蛙分类筛选的可选值。

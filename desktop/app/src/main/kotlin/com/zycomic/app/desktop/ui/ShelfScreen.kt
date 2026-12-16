@@ -1,67 +1,66 @@
 package com.zycomic.app.desktop.ui
 
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.unit.width
-import androidx.compose.ui.window.Dialog
-import com.zycomic.app.storage.ShelfCategory
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
-import com.zycomic.app.desktop.ShelfSort
-import com.zycomic.app.desktop.ShelfDisplay
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.ui.graphics.Color
+import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import com.zycomic.app.data.dto.Manga
+import com.zycomic.app.desktop.AppMode
 import com.zycomic.app.desktop.AppState
+import com.zycomic.app.desktop.ShelfSort
+import com.zycomic.app.desktop.ViewMode
+import com.zycomic.app.download.DownloadState
+import com.zycomic.app.storage.ShelfCategory
 import com.zycomic.app.storage.ShelfItem
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
- * 书架 / 继续阅读。
+ * 书架页。
  *
- * 顶部是"继续阅读"（按最近阅读时间排，含未收藏的历史），下面是书架本体。
- * 数据来自 [com.zycomic.app.storage.LibraryStore]，落盘在 `%APPDATA%\ZYComic\library.json`。
+ * 卡片与浏览页完全同一套（[MangaCard] / [MangaRow]）：右键菜单里放「归类 / 隐藏 / 移出书架」，
+ * 顶部也收成两条：分类条 + [DisplayBar]（显示 / 列数 / 排序），筛选收进「筛选」折叠面板。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ShelfScreen(
     state: AppState,
@@ -74,204 +73,259 @@ fun ShelfScreen(
     onAssignCategoryMany: (List<String>, Long) -> Unit = { _, _ -> },
     onMarkReadMany: (List<String>) -> Unit = {},
     onRemoveMany: (List<String>) -> Unit = {},
+    /** 列表滚动位置：切走再回来恢复。 */
+    initialScroll: Int = 0,
+    onScroll: (Int) -> Unit = {},
 ) {
-    // 只显示已加入书架的条目；仅仅“看过”的记录留在历史页，不混进书架
-    // 小说模式不再单独显示「继续阅读」：书架本身已按最近阅读排，避免同一本书出现两次
-    // 书架页只展示书架；阅读历史在「历史」页
-    val recent = emptyList<com.zycomic.app.storage.ShelfItem>()
     val shelf = state.shelfItemsForMode
     var assigning by remember { mutableStateOf<ShelfItem?>(null) }
     var creatingCategory by remember { mutableStateOf(false) }
-    // 多选批量操作 + 高级筛选
+    // 点被隐藏的书要先验口令：解锁后再继续打开
+    var showUnlock by remember { mutableStateOf(false) }
+    var unlockFor by remember { mutableStateOf<ShelfItem?>(null) }
+    var showPasswordDialog by remember { mutableStateOf(false) }
+    // 多选批量操作 + 筛选
     var selectMode by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var keyword by remember { mutableStateOf("") }
     var onlyUpdated by remember { mutableStateOf(false) }
+    var showFilters by remember { mutableStateOf(false) }
     var bulkCategoryOpen by remember { mutableStateOf(false) }
     // 来源筛选：null = 全部
     var sourceFilter by remember { mutableStateOf<String?>(null) }
+    // 阅读/下载状态筛选：都只在本次界面会话内生效，不落库
+    var readFilter by remember { mutableStateOf(ShelfReadFilter.ALL) }
+    var downloadFilter by remember { mutableStateOf(ShelfDownloadFilter.ALL) }
+    var onlyDownloaded by remember { mutableStateOf(false) }
     // 切换漫画/小说书架时清掉来源筛选，否则会显示 0 本
-    androidx.compose.runtime.LaunchedEffect(state.shelfMode) { sourceFilter = null }
+    LaunchedEffect(state.shelfMode) { sourceFilter = null }
+
+    // 已下载要扫盘（每章读 meta + 列目录），必须放 IO 协程，组合线程只读结果；
+    // 只在用到下载筛选且书架非空时扫，空书架/普通浏览不付出磁盘代价
+    val downloadTasks by state.downloads.tasks.collectAsState()
+    // 任务按页进度会频繁 upsert，只把「已完成任务集合」当失效 key，避免每下一页就重扫
+    val completedTaskIds = remember(downloadTasks) {
+        downloadTasks.filter { it.state == DownloadState.DONE }.map { it.chapterId }.sorted()
+    }
+    val needsDownloadedIds = downloadFilter != ShelfDownloadFilter.ALL || onlyDownloaded
+    val hasShelfItems = shelf.isNotEmpty()
+    // 刷新时机：进入书架（组合重新挂载）、切换下载筛选、书架由空变有、已完成集合变化、
+    // 外部显式失效（清空下载等）；删除单个已下载章节若不在 tasks 里，则靠重新进入书架兜底
+    val downloadedRefreshKey = listOf<Any>(
+        needsDownloadedIds,
+        hasShelfItems,
+        completedTaskIds,
+        state.downloadsRevision,
+    )
+    val downloadedMangaIds by produceState(
+        initialValue = emptySet<String>(),
+        key1 = downloadedRefreshKey,
+    ) {
+        value = if (needsDownloadedIds && hasShelfItems) {
+            loadDownloadedMangaIds(state)
+        } else {
+            emptySet()
+        }
+    }
 
     // 漫画模式和小说模式共用同一张书架表，但各自只看自己那一半
     val modeShelf = shelf.filter { item ->
         val isNovel = item.source.startsWith("novel", ignoreCase = true)
-        if (state.shelfMode == com.zycomic.app.desktop.AppMode.NOVEL) isNovel else !isNovel
+        if (state.shelfMode == AppMode.NOVEL) isNovel else !isNovel
     }
-    val visibleShelf = modeShelf.filter { item ->
-        (keyword.isBlank() || item.title.contains(keyword, ignoreCase = true) ||
-            item.author.contains(keyword, ignoreCase = true)) &&
-            (!onlyUpdated || state.updatedManga.contains(item.mangaId)) &&
-            (sourceFilter == null ||
-                if (sourceFilter == "novel") item.source.startsWith("novel", ignoreCase = true)
-                else item.source.equals(sourceFilter, ignoreCase = true))
-    }
+    val visibleShelf = filterShelfItems(
+        items = modeShelf,
+        keyword = keyword,
+        onlyUpdated = onlyUpdated,
+        updatedMangaIds = state.updatedManga,
+        sourceFilter = sourceFilter,
+        readFilter = readFilter,
+        downloadFilter = downloadFilter,
+        onlyDownloaded = onlyDownloaded,
+        downloadedMangaIds = downloadedMangaIds,
+        maskedIds = state.maskedShelfIds,
+        chapterReadMap = state.chapterReadMap,
+    )
+    val filterActive = isShelfFilterActive(
+        keyword = keyword,
+        onlyUpdated = onlyUpdated,
+        sourceFilter = sourceFilter,
+        readFilter = readFilter,
+        downloadFilter = downloadFilter,
+        onlyDownloaded = onlyDownloaded,
+    )
 
-    if (recent.isEmpty() && shelf.isEmpty() && state.categories.isEmpty()) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("书架还是空的", style = MaterialTheme.typography.titleSmall)
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "在漫画详情页点「加入书架」，或直接开始阅读，进度会自动记录。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
+    if (shelf.isEmpty() && state.categories.isEmpty()) {
+        EmptyState(
+            title = "书架还是空的",
+            hint = "在漫画详情页点「加入书架」，或直接开始阅读，进度会自动记录。",
+            glyph = ZyGlyph.Star,
+        )
         return
     }
 
-    // 统一用全局视图模式（设置/浏览/搜索/历史/书架共用一套）
-    val gridMode = state.viewMode == com.zycomic.app.desktop.ViewMode.GRID
-    val shelfGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+    val shelfGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState(
+        initialFirstVisibleItemIndex = initialScroll,
+    )
+    LaunchedEffect(shelfGridState) {
+        androidx.compose.runtime.snapshotFlow { shelfGridState.firstVisibleItemIndex }.collect { onScroll(it) }
+    }
+    val listMode = state.viewMode == ViewMode.LIST
 
     Box(Modifier.fillMaxSize()) {
-    GridScrollBar(shelfGridState)
-    LazyVerticalGrid(
-        state = shelfGridState,
-        columns = GridCells.Fixed(if (gridMode) (state.gridColumns.takeIf { it in 1..12 } ?: 5) else 1),
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            CategoryBar(
-                state = state,
-                onSelect = onSelectCategory,
-                onCreate = { creatingCategory = true },
-                onDelete = onDeleteCategory,
-            )
-        }
-        item(span = { GridItemSpan(maxLineSpan) }) { SortBar(state = state) }
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            Column(Modifier.fillMaxWidth()) {
-            @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
-            androidx.compose.foundation.layout.FlowRow(
-                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                itemVerticalAlignment = Alignment.CenterVertically,
-            ) {
-                OutlinedButton(onClick = onCheckUpdates, enabled = !state.updateChecking) {
-                    Text(if (state.updateChecking) "检查中…" else "检查更新")
-                }
-                OutlinedButton(onClick = {
-                    selectMode = !selectMode
-                    if (!selectMode) selected = emptySet()
-                }) { Text(if (selectMode) "退出多选" else "多选") }
-                OutlinedTextField(
-                    value = keyword,
-                    onValueChange = { keyword = it },
-                    singleLine = true,
-                    label = { Text("筛选书名/作者") },
-                )
-                androidx.compose.material3.FilterChip(
-                    selected = onlyUpdated,
-                    onClick = { onlyUpdated = !onlyUpdated },
-                    label = { Text("只看更新") },
-                )
-            }
-            // 来源筛选
-            androidx.compose.foundation.layout.FlowRow(
-                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                itemVerticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "来源",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                listOf(
-                    null to "全部来源",
-                    "manwa" to "漫蛙",
-                    "jm" to "JM",
-                    "picacg" to "哔咔",
-                    "local" to "本地",
-                    "plugin" to "插件",
-                    "novel" to "小说",
-                ).forEach { (value, label) ->
-                    androidx.compose.material3.FilterChip(
-                        selected = sourceFilter == value,
-                        onClick = { sourceFilter = value },
-                        label = { Text(label) },
-                    )
-                }
-                if (state.updateSummary.isNotBlank()) {
-                    Text(
-                        text = state.updateSummary,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-            }
-        }
-
-
-        if (visibleShelf.isNotEmpty()) {
+        GridScrollBar(shelfGridState)
+        LazyVerticalGrid(
+            state = shelfGridState,
+            columns = when {
+                listMode -> GridCells.Fixed(1)
+                state.gridColumns in 1..12 -> GridCells.Fixed(state.gridColumns)
+                else -> GridCells.Adaptive(150.dp)
+            },
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PagePadding,
+            verticalArrangement = Arrangement.spacedBy(if (listMode) ListGap else GridGap),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             item(span = { GridItemSpan(maxLineSpan) }) {
-                SectionHeader(
-                    "书架 · ${visibleShelf.size} 本" + if (selectMode) "（已选 ${selected.size}）" else "",
+                ShelfHeader(
+                    state = state,
+                    selectMode = selectMode,
+                    onToggleSelectMode = {
+                        selectMode = !selectMode
+                        if (!selectMode) selected = emptySet()
+                    },
+                    showFilters = showFilters || filterActive,
+                    onToggleFilters = { showFilters = !showFilters },
+                    onCheckUpdates = onCheckUpdates,
+                    onSetPassword = { showPasswordDialog = true },
+                    onToggleUnlock = {
+                        when {
+                            state.shelfHideUnlocked -> state.lockShelfHide()
+                            // 还没设口令：先去设一个
+                            !state.hasShelfHidePassword -> showPasswordDialog = true
+                            else -> {
+                                unlockFor = null
+                                showUnlock = true
+                            }
+                        }
+                    },
+                    onSelectCategory = onSelectCategory,
+                    onCreateCategory = { creatingCategory = true },
+                    onDeleteCategory = onDeleteCategory,
                 )
             }
+            if (showFilters || filterActive) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    ShelfFilterPanel(
+                        keyword = keyword,
+                        onKeyword = { keyword = it },
+                        onlyUpdated = onlyUpdated,
+                        onOnlyUpdated = { onlyUpdated = !onlyUpdated },
+                        sourceFilter = sourceFilter,
+                        onSourceFilter = { sourceFilter = it },
+                        readFilter = readFilter,
+                        onReadFilter = { readFilter = it },
+                        downloadFilter = downloadFilter,
+                        onDownloadFilter = { downloadFilter = it },
+                        onlyDownloaded = onlyDownloaded,
+                        onOnlyDownloaded = { onlyDownloaded = !onlyDownloaded },
+                    )
+                }
+            }
+
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Text(
+                    text = "书架 · ${visibleShelf.size} 本" + if (selectMode) "（已选 ${selected.size}）" else "",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+
+            if (visibleShelf.isEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Box(Modifier.fillMaxWidth().padding(vertical = 40.dp), contentAlignment = Alignment.Center) {
+                        Text(
+                            if (filterActive) "没有符合条件的漫画" else "书架里还没有漫画",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
             gridItems(visibleShelf, key = { "shelf-${it.mangaId}" }) { item ->
                 val isSelected = item.mangaId in selected
-                if (gridMode) {
-                    ShelfCard(
-                        item = item,
-                        onOpen = {
-                            if (selectMode) {
-                                selected = if (isSelected) selected - item.mangaId else selected + item.mangaId
-                            } else {
-                                onResume(item)
-                            }
-                        },
-                        onAssign = { assigning = item },
+                val masked = state.isShelfMasked(item.mangaId)
+                val hidden = state.isShelfHidden(item.mangaId)
+                val manga = shelfItemToManga(state, item, masked)
+                // 被隐藏的书点一下要先验口令：解锁后再继续原来的动作
+                val openItem: () -> Unit = {
+                    if (selectMode) {
+                        selected = if (isSelected) selected - item.mangaId else selected + item.mangaId
+                    } else if (masked) {
+                        unlockFor = item
+                        showUnlock = true
+                    } else {
+                        onResume(item)
+                    }
+                }
+                // 右键菜单：归类 / 隐藏 / 移出书架（被隐藏时菜单只剩「输入口令查看」）
+                val menu = if (masked) {
+                    emptyList()
+                } else {
+                    buildList {
+                        add(CardMenuItem("继续阅读") { onResume(item) })
+                        add(CardMenuItem("归类…") { assigning = item })
+                        if (hidden) {
+                            add(CardMenuItem("取消隐藏") { state.requestUnhideShelfItems(listOf(item.mangaId)) })
+                        } else {
+                            add(CardMenuItem("隐藏（遮住封面与书名）") { state.requestHideShelfItems(listOf(item.mangaId)) })
+                        }
+                        add(CardMenuItem("移出书架") { state.removeFromShelf(item.mangaId) })
+                    }
+                }
+                if (listMode) {
+                    MangaRow(
+                        manga = manga,
+                        onClick = openItem,
+                        titleFull = state.titleFull,
                         selected = isSelected,
-                        selectMode = selectMode,
+                        selectionMode = selectMode,
+                        extraMenu = menu,
+                        masked = masked,
                     )
                 } else {
-                    ShelfRow(
-                        item = item,
-                        onOpen = {
-                            if (selectMode) {
-                                selected = if (isSelected) selected - item.mangaId else selected + item.mangaId
-                            } else {
-                                onResume(item)
-                            }
-                        },
+                    MangaCard(
+                        manga = manga,
+                        onClick = openItem,
+                        titlePlace = state.titlePlace,
+                        titleFull = state.titleFull,
                         selected = isSelected,
-                        selectMode = selectMode,
-                        onRemove = { state.removeFromShelf(item.mangaId) },
-                        onAssign = { assigning = item },
-                        categoryName = state.categories.firstOrNull { it.id == item.categoryId }?.name,
-                        hasUpdate = state.updatedManga.contains(item.mangaId),
+                        selectionMode = selectMode,
+                        extraMenu = menu,
+                        masked = masked,
                     )
                 }
             }
+            item(span = { GridItemSpan(maxLineSpan) }) { Spacer(Modifier.height(56.dp)) }
         }
-    }
-    if (selectMode) {
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            tonalElevation = 4.dp,
-            modifier = Modifier.fillMaxWidth().align(Alignment.BottomCenter),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text("已选 ${selected.size} 本", style = MaterialTheme.typography.labelMedium)
-                TextButton(onClick = {
+
+        if (selectMode) {
+            SelectionBar(
+                count = selected.size,
+                total = visibleShelf.size,
+                onSelectAll = {
                     selected = if (selected.size == visibleShelf.size) emptySet() else visibleShelf.map { it.mangaId }.toSet()
-                }) { Text("全选/取消") }
+                },
+                onCancel = { selectMode = false; selected = emptySet() },
+                modifier = Modifier.align(Alignment.BottomCenter),
+            ) {
                 Box {
-                    OutlinedButton(enabled = selected.isNotEmpty(), onClick = { bulkCategoryOpen = true }) { Text("加分类") }
+                    ToolbarButton(
+                        label = "加分类",
+                        onClick = { bulkCategoryOpen = true },
+                        enabled = selected.isNotEmpty(),
+                    )
                     DropdownMenu(expanded = bulkCategoryOpen, onDismissRequest = { bulkCategoryOpen = false }) {
                         DropdownMenuItem(text = { Text("未分类") }, onClick = {
                             bulkCategoryOpen = false
@@ -287,22 +341,44 @@ fun ShelfScreen(
                         }
                     }
                 }
-                OutlinedButton(enabled = selected.isNotEmpty(), onClick = {
-                    onMarkReadMany(selected.toList())
-                    selected = emptySet()
-                }) { Text("标记已读") }
-                OutlinedButton(enabled = selected.isNotEmpty(), onClick = {
-                    onRemoveMany(selected.toList())
-                    selected = emptySet()
-                }) { Text("移出书架") }
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = { selectMode = false; selected = emptySet() }) { Text("取消") }
+                ToolbarButton(
+                    label = "标记已读",
+                    onClick = {
+                        onMarkReadMany(selected.toList())
+                        selected = emptySet()
+                    },
+                    enabled = selected.isNotEmpty(),
+                )
+                ToolbarButton(
+                    label = "隐藏",
+                    onClick = {
+                        state.requestHideShelfItems(selected.toList())
+                        selected = emptySet()
+                    },
+                    enabled = selected.isNotEmpty(),
+                    modifier = Modifier.testTag("shelf-bulk-hide"),
+                )
+                ToolbarButton(
+                    label = "取消隐藏",
+                    onClick = {
+                        state.requestUnhideShelfItems(selected.toList())
+                        selected = emptySet()
+                    },
+                    enabled = selected.isNotEmpty(),
+                    modifier = Modifier.testTag("shelf-bulk-unhide"),
+                )
+                ToolbarButton(
+                    label = "移出书架",
+                    onClick = {
+                        onRemoveMany(selected.toList())
+                        selected = emptySet()
+                    },
+                    enabled = selected.isNotEmpty(),
+                    danger = true,
+                )
             }
         }
     }
-
-    }
-
 
     assigning?.let { item ->
         AssignCategoryDialog(
@@ -325,123 +401,312 @@ fun ShelfScreen(
             onDismiss = { creatingCategory = false },
         )
     }
+
+    if (showPasswordDialog) {
+        ShelfHidePasswordDialog(state = state, onDismiss = { showPasswordDialog = false })
+    }
+    if (showUnlock) {
+        ShelfHideUnlockDialog(
+            state = state,
+            onDismiss = { showUnlock = false; unlockFor = null },
+            onUnlocked = {
+                showUnlock = false
+                val target = unlockFor
+                unlockFor = null
+                if (target != null) onResume(target)
+            },
+        )
+    }
 }
 
-@Composable
-private fun SectionHeader(text: String) {
-    Text(
-        text = text,
-        style = MaterialTheme.typography.titleSmall,
-        color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.padding(top = 12.dp, bottom = 8.dp),
+/**
+ * 扫盘聚合已下载漫画 id：磁盘 IO 放 IO 线程，失败兜底为空集合
+ * （最坏只是已下载筛选暂时偏少，不能让书架整页崩掉）。
+ */
+private suspend fun loadDownloadedMangaIds(state: AppState): Set<String> =
+    withContext(Dispatchers.IO) {
+        try {
+            downloadedMangaIdsOf(state.downloads.downloadedChapters())
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+/** 书架条目 → 卡片数据：下面那行小字放进度（有更新时带上「有新章节」）。 */
+private fun shelfItemToManga(state: AppState, item: ShelfItem, masked: Boolean): Manga {
+    val progress = when {
+        item.lastChapterName.isNotBlank() && item.source.startsWith("novel", ignoreCase = true) && item.lastPageTotal > 0 ->
+            "已读 ${item.lastPage.coerceIn(0, 100)}%"
+        item.lastChapterName.isNotBlank() && item.lastPageTotal > 0 ->
+            "${item.lastChapterName} · 第 ${item.lastPage + 1}/${item.lastPageTotal} 页"
+        item.lastChapterName.isNotBlank() -> item.lastChapterName
+        else -> ""
+    }
+    val caption = if (masked) {
+        ""
+    } else {
+        listOf(
+            if (state.updatedManga.contains(item.mangaId)) "有新章节" else "",
+            progress,
+        ).filter { it.isNotBlank() }.joinToString(" · ")
+    }
+    return Manga(
+        id = item.mangaId,
+        name = item.title.ifBlank { "（未命名）" },
+        picx = item.coverUrl,
+        author = if (masked) "" else item.author,
+        lastChapter = caption,
     )
 }
 
+/** 书架顶部的两条：分类条 + 显示/列数/排序 + 操作行（筛选 / 多选 / 检查更新 / 隐藏控制）。 */
 @Composable
-private fun ShelfRow(
-    item: ShelfItem,
-    onOpen: () -> Unit,
-    onRemove: (() -> Unit)? = null,
-    onAssign: (() -> Unit)? = null,
-    categoryName: String? = null,
-    hasUpdate: Boolean = false,
-    selected: Boolean = false,
-    selectMode: Boolean = false,
+private fun ShelfHeader(
+    state: AppState,
+    selectMode: Boolean,
+    onToggleSelectMode: () -> Unit,
+    showFilters: Boolean,
+    onToggleFilters: () -> Unit,
+    onCheckUpdates: () -> Unit,
+    onSetPassword: () -> Unit,
+    onToggleUnlock: () -> Unit,
+    onSelectCategory: (Long?) -> Unit,
+    onCreateCategory: () -> Unit,
+    onDeleteCategory: (Long) -> Unit,
 ) {
-    val cover = rememberRemoteImage(item.coverUrl.takeIf { it.isNotBlank() })
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        CategoryBar(
+            state = state,
+            onSelect = onSelectCategory,
+            onCreate = onCreateCategory,
+            onDelete = onDeleteCategory,
+        )
+        DisplayBar(
+            mode = state.viewMode,
+            columns = state.gridColumns,
+            onModeChange = { state.switchViewMode(it) },
+            onColumnsChange = { state.switchGridColumns(it) },
+        ) {
+            ShelfSortChips(state)
+        }
+        ShelfActionRow(
+            state = state,
+            selectMode = selectMode,
+            showFilters = showFilters,
+            onToggleSelectMode = onToggleSelectMode,
+            onToggleFilters = onToggleFilters,
+            onCheckUpdates = onCheckUpdates,
+            onSetPassword = onSetPassword,
+            onToggleUnlock = onToggleUnlock,
+        )
+    }
+}
 
-    Surface(
-        color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(10.dp),
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onOpen),
+/** 排序 chips（并进 [DisplayBar] 那一行，不用单独占一行）。 */
+@Composable
+private fun ShelfSortChips(state: AppState) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        listOf(
+            ShelfSort.ADDED to "加入时间",
+            ShelfSort.LAST_READ to "最近阅读",
+            ShelfSort.TITLE to "标题",
+        ).forEach { (mode, label) ->
+            FilterChip(
+                selected = state.shelfSort == mode,
+                onClick = { state.switchShelfSort(mode) },
+                label = { Text(label) },
+            )
+        }
+    }
+}
+
+/** 操作行：筛选 / 多选 / 检查更新 / 隐藏控制（一直显示，免得没设口令时找不到入口）。 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ShelfActionRow(
+    state: AppState,
+    selectMode: Boolean,
+    showFilters: Boolean,
+    onToggleSelectMode: () -> Unit,
+    onToggleFilters: () -> Unit,
+    onCheckUpdates: () -> Unit,
+    onSetPassword: () -> Unit,
+    onToggleUnlock: () -> Unit,
+) {
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        ToolbarButton(
+            label = "筛选",
+            onClick = onToggleFilters,
+            selected = showFilters,
+            icon = ZyGlyph.Filter,
+        )
+        ToolbarButton(
+            label = if (selectMode) "退出多选" else "多选",
+            onClick = onToggleSelectMode,
+            selected = selectMode,
+            icon = ZyGlyph.Check,
+        )
+        ToolbarButton(
+            label = if (state.updateChecking) "检查中…" else "检查更新",
+            onClick = onCheckUpdates,
+            enabled = !state.updateChecking,
+            icon = ZyGlyph.Refresh,
+        )
+        ToolbarButton(
+            label = when {
+                !state.hasShelfHidePassword -> "🔒 隐藏（未设口令）"
+                state.shelfHideUnlocked -> "🔓 上锁"
+                else -> "🔒 解锁隐藏（${state.hiddenShelfCount} 本）"
+            },
+            onClick = onToggleUnlock,
+            selected = state.shelfHideUnlocked,
+            modifier = Modifier.testTag("shelf-hide-toggle"),
+        )
+        ToolbarButton(
+            label = if (state.hasShelfHidePassword) "修改隐藏口令" else "设置隐藏口令",
+            onClick = onSetPassword,
+            modifier = Modifier.testTag("shelf-hide-password"),
+        )
+        if (state.updateSummary.isNotBlank()) {
+            Text(
+                text = state.updateSummary,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** 收起在「筛选」按钮后面的面板：关键词 / 只看更新 / 阅读状态 / 下载状态 / 来源。 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ShelfFilterPanel(
+    keyword: String,
+    onKeyword: (String) -> Unit,
+    onlyUpdated: Boolean,
+    onOnlyUpdated: () -> Unit,
+    sourceFilter: String?,
+    onSourceFilter: (String?) -> Unit,
+    readFilter: ShelfReadFilter,
+    onReadFilter: (ShelfReadFilter) -> Unit,
+    downloadFilter: ShelfDownloadFilter,
+    onDownloadFilter: (ShelfDownloadFilter) -> Unit,
+    onlyDownloaded: Boolean,
+    onOnlyDownloaded: () -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(
-            modifier = Modifier.padding(10.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(width = 56.dp, height = 76.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (cover != null) {
-                    Image(
-                        bitmap = cover,
-                        contentDescription = item.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else {
-                    // 小说封面常被源站防盗链挡住：用书名首字当占位，别显示黑块
-                    Text(
-                        text = item.title.take(1).ifBlank { "书" },
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-            }
-
-            Spacer(Modifier.width(12.dp))
-
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = item.title.ifBlank { "（未命名）" },
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.height(4.dp))
-
-                val subtitle = when {
-                    item.lastChapterName.isNotBlank() && item.lastPageTotal > 0 ->
-                        "${item.lastChapterName} · 第 ${item.lastPage + 1}/${item.lastPageTotal} 页"
-                    item.lastChapterName.isNotBlank() -> item.lastChapterName
-                    else -> "尚未开始阅读"
-                }
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-
-                if (item.lastPageTotal > 1) {
-                    Spacer(Modifier.height(6.dp))
-                    LinearProgressIndicator(
-                        progress = { (item.lastPage + 1).toFloat() / item.lastPageTotal },
-                        modifier = Modifier.fillMaxWidth(0.6f).height(3.dp),
-                    )
-                }
-            }
-
-            if (hasUpdate) {
-                Text(
-                    text = "有新章节",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = 6.dp),
+            OutlinedTextField(
+                value = keyword,
+                onValueChange = onKeyword,
+                singleLine = true,
+                label = { Text("筛选书名/作者") },
+                modifier = Modifier.weight(1f),
+            )
+            FilterChip(
+                selected = onlyUpdated,
+                onClick = onOnlyUpdated,
+                label = { Text("只看更新") },
+            )
+        }
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "阅读",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            listOf(
+                Triple(ShelfReadFilter.ALL, "全部", "shelf-filter-read-all"),
+                Triple(ShelfReadFilter.UNREAD, "未读", "shelf-filter-read-unread"),
+                Triple(ShelfReadFilter.READ, "已读", "shelf-filter-read-read"),
+            ).forEach { (value, label, tag) ->
+                FilterChip(
+                    selected = readFilter == value,
+                    onClick = { onReadFilter(value) },
+                    label = { Text(label) },
+                    modifier = Modifier.testTag(tag),
                 )
             }
-            if (categoryName != null) {
-                Text(
-                    text = categoryName,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = 6.dp),
+        }
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "下载",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            listOf(
+                Triple(ShelfDownloadFilter.ALL, "全部", "shelf-filter-download-all"),
+                Triple(ShelfDownloadFilter.DOWNLOADED, "已下载", "shelf-filter-download-downloaded"),
+                Triple(ShelfDownloadFilter.NOT_DOWNLOADED, "未下载", "shelf-filter-download-not-downloaded"),
+            ).forEach { (value, label, tag) ->
+                FilterChip(
+                    selected = downloadFilter == value,
+                    onClick = { onDownloadFilter(value) },
+                    label = { Text(label) },
+                    modifier = Modifier.testTag(tag),
                 )
             }
-            if (onAssign != null) {
-                TextButton(onClick = onAssign) { Text("归类", style = MaterialTheme.typography.labelSmall) }
-            }
-            if (onRemove != null) {
-                TextButton(onClick = onRemove) { Text("移出", style = MaterialTheme.typography.labelSmall) }
+            FilterChip(
+                selected = onlyDownloaded,
+                onClick = onOnlyDownloaded,
+                label = { Text("仅显示已下载") },
+                modifier = Modifier.testTag("shelf-only-downloaded"),
+            )
+        }
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "来源",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            listOf(
+                null to "全部来源",
+                "manwa" to "漫蛙",
+                "jm" to "JM",
+                "picacg" to "哔咔",
+                "local" to "本地",
+                "plugin" to "插件",
+                "novel" to "小说",
+            ).forEach { (value, label) ->
+                FilterChip(
+                    selected = sourceFilter == value,
+                    onClick = { onSourceFilter(value) },
+                    label = { Text(label) },
+                )
             }
         }
     }
 }
+
 @Composable
 private fun CategoryBar(
     state: AppState,
@@ -452,8 +717,7 @@ private fun CategoryBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
-            .padding(bottom = 6.dp),
+            .horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -522,110 +786,6 @@ private fun NewCategoryDialog(onConfirm: (String) -> Unit, onDismiss: () -> Unit
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(onClick = { if (name.isNotBlank()) onConfirm(name) }, enabled = name.isNotBlank()) { Text("创建") }
                     TextButton(onClick = onDismiss) { Text("取消") }
-                }
-            }
-        }
-    }
-}
-@Composable
-private fun SortBar(state: AppState) {
-    Row(
-        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(bottom = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        listOf(
-            ShelfSort.ADDED to "加入时间",
-            ShelfSort.LAST_READ to "最近阅读",
-            ShelfSort.TITLE to "标题",
-        ).forEach { (mode, label) ->
-            FilterChip(
-                selected = state.shelfSort == mode,
-                onClick = { state.switchShelfSort(mode) },
-                label = { Text(label) },
-            )
-        }
-        DisplayBar(
-            mode = state.viewMode,
-            columns = state.gridColumns,
-            onModeChange = { state.switchViewMode(it) },
-            onColumnsChange = { state.switchGridColumns(it) },
-            modifier = Modifier.weight(1f),
-        )
-    }
-}
-
-@Composable
-private fun ShelfCard(
-    item: ShelfItem,
-    onOpen: () -> Unit,
-    onAssign: (() -> Unit)? = null,
-    selected: Boolean = false,
-    selectMode: Boolean = false,
-) {
-    val cover = rememberRemoteImage(item.coverUrl.takeIf { it.isNotBlank() })
-    Surface(
-        color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(10.dp),
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onOpen),
-    ) {
-        Column(Modifier.padding(6.dp)) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    // 用比例而不是固定高度：改列数时封面宽高同步变化，不会被裁成一条
-                    .aspectRatio(0.72f)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (cover != null) {
-                    Image(bitmap = cover, contentDescription = item.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                } else {
-                    Text(
-                        text = item.title.take(1).ifBlank { "书" },
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(5.dp)
-                        .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(4.dp))
-                        .padding(horizontal = 5.dp, vertical = 1.dp),
-                ) {
-                    Text(
-                        text = sourceLabel(item.source),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White,
-                    )
-                }
-            }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = item.title.ifBlank { "（未命名）" },
-                style = MaterialTheme.typography.labelSmall,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (item.lastChapterName.isNotBlank()) {
-                val progressText = if (item.source.startsWith("novel", ignoreCase = true) && item.lastPageTotal > 0) {
-                    "已读 ${item.lastPage.coerceIn(0, 100)}%"
-                } else {
-                    item.lastChapterName
-                }
-                Text(
-                    text = progressText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (onAssign != null) {
-                TextButton(onClick = onAssign, contentPadding = PaddingValues(0.dp)) {
-                    Text("归类", style = MaterialTheme.typography.labelSmall)
                 }
             }
         }

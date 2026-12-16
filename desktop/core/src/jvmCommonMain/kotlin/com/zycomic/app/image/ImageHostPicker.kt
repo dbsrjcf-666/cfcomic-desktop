@@ -68,15 +68,50 @@ object ImageHostPicker {
         results.filter { it.second }.minByOrNull { it.third }?.let { (host, _, ms) -> host to ms }
     }
 
-    /** 返回 true 表示该域名可用；探测失败的原因通过返回值供调试输出。 */
+    /**
+     * 逐个测速：返回 `host to 耗时毫秒`，失败的是 `null`。
+     *
+     * 与 [pickFastest] 的区别是**保留失败项**，设置页要把「哪个图源超时」也显示出来。
+     */
+    suspend fun probeAll(
+        hosts: List<String>,
+        timeoutMs: Long = 3_000,
+    ): List<Pair<String, Long?>> = coroutineScope {
+        val candidates = hosts
+            .map { it.trim().removePrefix("https://").removePrefix("http://").trimEnd('/') }
+            .filter { it.isNotBlank() }
+            .distinct()
+        if (candidates.isEmpty()) return@coroutineScope emptyList()
+
+        val client = probeClient(timeoutMs)
+        candidates.map { host ->
+            async(Dispatchers.IO) {
+                val started = System.currentTimeMillis()
+                val ok = runCatching { probeDetail(host, client) }.getOrDefault(false)
+                host to (if (ok) System.currentTimeMillis() - started else null)
+            }
+        }.awaitAll()
+    }
+
+    /**
+     * 返回 true 表示该域名可用。
+     *
+     * 用 GET 而不是 HEAD：哔咔的 `storage-*` CDN 对 HEAD 直接超时/拒绝，
+     * 但真实图片 GET 是 200（手机端日志 `real_image_get` 也是这么测的）。
+     * 只取前 1KB（Range），既能确认真能取到内容，又不会把整张图拉下来。
+     */
     private suspend fun probeDetail(host: String, client: OkHttpClient): Boolean = withContext(Dispatchers.IO) {
         runCatching {
             val request = Request.Builder()
                 .url("https://$host/")
-                .head()
+                .header("Range", "bytes=0-1023")
+                .header("Accept", "image/*,*/*;q=0.8")
+                .header("User-Agent", "ZYComic/1.0")
+                .get()
                 .build()
             client.newCall(request).execute().use { response ->
-                response.code in 200..399 || response.code == 403
+                // CDN 根目录常见 200/204/206/403/404；5xx 与重定向才算不可用
+                response.code in 200..499
             }
         }.getOrDefault(false)
     }

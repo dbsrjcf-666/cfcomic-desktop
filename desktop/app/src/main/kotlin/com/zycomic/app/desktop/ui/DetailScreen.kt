@@ -65,7 +65,7 @@ import com.zycomic.app.reader.ChapterUrls
 fun DetailScreen(
     state: AppState,
     manga: Manga,
-    onRead: (Chapter) -> Unit,
+    onRead: (Manga, Chapter) -> Unit,
     onContinue: (com.zycomic.app.storage.ShelfItem) -> Unit,
     onDownload: (Chapter) -> Unit,
     onTagClick: (String) -> Unit = {},
@@ -276,10 +276,33 @@ fun DetailScreen(
 
         // ---------- 右栏 ----------
         Column(Modifier.weight(1f).fillMaxHeight()) {
+            // 主操作行：加入书架 / 继续读（一眼能看到的两个动作）
             @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
             androidx.compose.foundation.layout.FlowRow(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (state.isOnShelf(shown.id)) {
+                    Button(onClick = { state.toggleShelf(shown) }) { Text("✓ 已加入书架") }
+                } else {
+                    Button(onClick = { state.addToShelf(shown) }) { Text("＋ 加入书架") }
+                }
+
+                if (saved != null) {
+                    Button(onClick = { onContinue(saved) }) {
+                        Text("继续读 ${saved.lastChapterName} · p.${saved.lastPage + 1}")
+                    }
+                } else if (chapters.isNotEmpty()) {
+                    Button(onClick = { onRead(shown, chapters.first()) }) { Text("从第 1 章开始") }
+                }
+            }
+
+            // 次要操作行：章节计数、搜章节、换源、批量下载
+            androidx.compose.foundation.layout.FlowRow(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 itemVerticalAlignment = Alignment.CenterVertically,
             ) {
@@ -301,28 +324,6 @@ fun DetailScreen(
                     label = { Text("搜章节") },
                     modifier = Modifier.width(170.dp),
                 )
-
-                if (state.isOnShelf(shown.id)) {
-                    Button(onClick = { state.toggleShelf(shown) }) { Text("✓ 已加入书架") }
-                } else {
-                    Button(onClick = { state.addToShelf(shown) }) { Text("＋ 加入书架") }
-                }
-
-                if (saved != null) {
-                    Button(onClick = { onContinue(saved) }) {
-                        Text("继续读 ${saved.lastChapterName} · p.${saved.lastPage + 1}")
-                    }
-                } else if (chapters.isNotEmpty()) {
-                    Button(onClick = { onRead(chapters.first()) }) { Text("从第 1 章开始") }
-                }
-            }
-
-            androidx.compose.foundation.layout.FlowRow(
-                modifier = Modifier.padding(horizontal = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                itemVerticalAlignment = Alignment.CenterVertically,
-            ) {
                 OutlinedButton(onClick = { showMigrate = true }) { Text("换源") }
                 OutlinedButton(
                     onClick = {
@@ -341,56 +342,59 @@ fun DetailScreen(
                 }
             }
 
-            RelatedRow(related = shown.loveList) { related -> state.go(Screen.Detail(related)) }
-
             HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
 
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                listOf("全部", "未下载", "已下载").forEachIndexed { index, label ->
-                    FilterChip(
-                        selected = chapterFilter == index,
-                        onClick = { chapterFilter = index },
-                        label = { Text(label) },
-                    )
-                }
-                Text(
-                    text = "${mainChapters.size} 话",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+            if (loading) {                LoadingState(text = "章节加载中…")
+            } else if (chapters.isEmpty()) {
+                EmptyState(
+                    title = "没有解析到章节",
+                    hint = "可能是线路不稳或该源返回的结构变了：可以先「换源」，或到设置里重新测速线路。",
+                    glyph = ZyGlyph.List,
+                    action = "换源",
+                    onAction = { showMigrate = true },
                 )
-            }
-
-            if (editionLabels.any { it.isNotBlank() }) {
-                @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
-                androidx.compose.foundation.layout.FlowRow(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    FilterChip(
-                        selected = editionChoice == "all",
-                        onClick = { editionChoice = "all" },
-                        label = { Text("全部版本") },
-                    )
-                    editionLabels.forEach { label ->
+                    listOf("全部", "未下载", "已下载").forEachIndexed { index, label ->
                         FilterChip(
-                            selected = resolvedEdition == label && editionChoice != "all",
-                            onClick = { editionChoice = label },
-                            label = { Text(if (label.isBlank()) "原版" else label) },
+                            selected = chapterFilter == index,
+                            onClick = { chapterFilter = index },
+                            label = { Text(label) },
                         )
                     }
+                    Text(
+                        text = "${mainChapters.size} 话",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-            }
 
-            if (loading) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(strokeWidth = 2.dp)
+                if (editionLabels.any { it.isNotBlank() }) {
+                    @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+                    androidx.compose.foundation.layout.FlowRow(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        FilterChip(
+                            selected = editionChoice == "all",
+                            onClick = { editionChoice = "all" },
+                            label = { Text("全部版本") },
+                        )
+                        editionLabels.forEach { label ->
+                            FilterChip(
+                                selected = resolvedEdition == label && editionChoice != "all",
+                                onClick = { editionChoice = label },
+                                label = { Text(if (label.isBlank()) "原版" else label) },
+                            )
+                        }
+                    }
                 }
-            } else {
+
                 Box(Modifier.fillMaxSize()) {
                     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
                     ScrollableLazyColumn(
@@ -415,7 +419,7 @@ fun DetailScreen(
                                             selectedChapters + chapter.id
                                         }
                                     } else {
-                                        onRead(chapter)
+                                        onRead(shown, chapter)
                                     }
                                 },
                                 onDownload = { onDownload(chapter) },
@@ -439,6 +443,14 @@ fun DetailScreen(
                             }
                             if (specialOpen) {
                                 items(specialChapters, key = { "special-${it.id}" }) { chapter -> ChapterEntry(chapter) }
+                            }
+                        }
+                        // 相关推荐放在列表末尾：放在章节上方会把章节往下挤，章节多时要滑很久才看到目录
+                        if (shown.loveList.isNotEmpty()) {
+                            item(key = "related") {
+                                RelatedRow(related = shown.loveList) { related ->
+                                    state.go(Screen.Detail(related))
+                                }
                             }
                         }
                     }
@@ -571,7 +583,7 @@ private fun ChapterRow(
         modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (selectable) {
@@ -618,18 +630,27 @@ private fun ChapterRow(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                task?.state == com.zycomic.app.download.DownloadState.FAILED -> TextButton(onClick = onDownload) {
-                    Text("重试", style = MaterialTheme.typography.labelSmall)
-                }
-                else -> TextButton(onClick = onDownload) {
-                    Text("下载", style = MaterialTheme.typography.labelSmall)
-                }
+                task?.state == com.zycomic.app.download.DownloadState.FAILED -> CompactAction("重试", onDownload)
+                else -> CompactAction("下载", onDownload)
             }
         }
     }
 }
-/** 相关推荐（漫蛙详情接口返回的 love_list）。 */
+/** 章节行里的紧凑文字动作（比 TextButton 矮 20dp，一屏能多看几话）。 */
 @Composable
+private fun CompactAction(label: String, onClick: () -> Unit) {
+    Text(
+        text = label,
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+    )
+}
+
+/** 相关推荐（漫蛙详情接口返回的 love_list）。 */@Composable
 private fun RelatedRow(related: List<Manga>, onOpen: (Manga) -> Unit) {
     if (related.isEmpty()) return
     Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {

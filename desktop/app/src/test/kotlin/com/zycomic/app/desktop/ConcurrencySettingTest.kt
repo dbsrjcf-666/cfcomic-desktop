@@ -30,11 +30,44 @@ class ConcurrencySettingTest {
     @Test
     fun `小说缓存并发默认 2 同样夹取`() {
         val state = newState()
-        assertEquals(2, state.novelCacheConcurrency)
-        state.switchNovelCacheConcurrency(6)
-        assertEquals(6, state.novelCacheConcurrency)
-        state.switchNovelCacheConcurrency(-1)
-        assertEquals(1, state.novelCacheConcurrency)
+        assertEquals(2, state.novel.cacheConcurrency)
+        state.novel.switchNovelCacheConcurrency(6)
+        assertEquals(6, state.novel.cacheConcurrency)
+        state.novel.switchNovelCacheConcurrency(-1)
+        assertEquals(1, state.novel.cacheConcurrency)
+    }
+
+    @Test
+    fun `阅读预取并发与下一页数默认值与夹取`() {
+        val state = newState()
+        assertEquals(READER_PREFETCH_CONCURRENCY_DEFAULT, state.readerPrefetchConcurrency)
+        assertEquals(NEXT_PREFETCH_PAGES_DEFAULT, state.nextChapterPrefetchPages)
+
+        state.switchReaderPrefetchConcurrency(5)
+        assertEquals(5, state.readerPrefetchConcurrency)
+        state.switchReaderPrefetchConcurrency(0)
+        assertEquals(READER_PREFETCH_CONCURRENCY_MIN, state.readerPrefetchConcurrency)
+        state.switchReaderPrefetchConcurrency(99)
+        assertEquals(READER_PREFETCH_CONCURRENCY_MAX, state.readerPrefetchConcurrency)
+
+        state.switchNextChapterPrefetchPages(20)
+        assertEquals(20, state.nextChapterPrefetchPages)
+        state.switchNextChapterPrefetchPages(1)
+        assertEquals(NEXT_PREFETCH_PAGES_MIN, state.nextChapterPrefetchPages)
+        state.switchNextChapterPrefetchPages(999)
+        assertEquals(NEXT_PREFETCH_PAGES_MAX, state.nextChapterPrefetchPages)
+    }
+
+    @Test
+    fun `阅读预取设置重启后保持`() {
+        val store = LibraryStore(Files.createTempDirectory("zy-conc-persist").resolve("library.db"))
+        val state = AppState(store)
+        state.switchReaderPrefetchConcurrency(4)
+        state.switchNextChapterPrefetchPages(16)
+
+        val reloaded = AppState(store)
+        assertEquals(4, reloaded.readerPrefetchConcurrency)
+        assertEquals(16, reloaded.nextChapterPrefetchPages)
     }
 
     @Test

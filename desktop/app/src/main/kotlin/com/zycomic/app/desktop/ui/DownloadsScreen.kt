@@ -23,9 +23,12 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.zycomic.app.desktop.AppState
@@ -73,17 +76,18 @@ fun DownloadsScreen(state: AppState, onOpen: (ChapterMeta) -> Unit, onRetry: (Do
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (state.downloads.paused) {
-                OutlinedButton(onClick = { state.downloads.resumeQueue() }) { Text("继续队列") }
+                ToolbarButton(label = "继续队列", onClick = { state.downloads.resumeQueue() })
             } else {
-                OutlinedButton(onClick = { state.downloads.pauseQueue() }) { Text("暂停队列") }
+                ToolbarButton(label = "暂停队列", onClick = { state.downloads.pauseQueue() })
             }
-            OutlinedButton(
+            ToolbarButton(
+                label = "全部重试",
                 onClick = {
                     val n = state.downloads.retryAllFailed()
                     state.showNotice(if (n > 0) "已重试 $n 个失败任务" else "没有失败的任务")
                 },
-            ) { Text("全部重试") }
-            OutlinedButton(onClick = { state.downloads.clearFinished() }) { Text("清空已完成") }
+            )
+            ToolbarButton(label = "清空已完成", onClick = { state.downloads.clearFinished() }, danger = true)
             Text(
                 text = if (state.downloads.paused) "队列已暂停" else "",
                 style = MaterialTheme.typography.labelSmall,
@@ -103,17 +107,11 @@ private fun DownloadsBody(
     completed: List<ChapterMeta>,
 ) {
     if (tasks.isEmpty() && completed.isEmpty()) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("还没有下载", style = MaterialTheme.typography.titleSmall)
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "在漫画详情页点章节右侧的「下载」，下载完成后可离线阅读。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
+        EmptyState(
+            title = "还没有下载",
+            hint = "在漫画详情页点章节右侧的「下载」，下载完成后可离线阅读。",
+            glyph = ZyGlyph.Download,
+        )
         return
     }
 
@@ -125,11 +123,14 @@ private fun DownloadsBody(
     fun titleOf(mangaId: String, fallback: String): String =
         fallback.ifBlank { state.mangaTitleOf(mangaId) }.ifBlank { "未知漫画" }
 
+    // 已下载按书折叠：默认收起，点书名那行展开（或直接「离线阅读」一键打开第一章）
+    var expandedBooks by remember { mutableStateOf(emptySet<String>()) }
+
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
     ScrollableLazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
+        contentPadding = PagePadding,
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         if (tasks.isNotEmpty()) {
@@ -177,30 +178,56 @@ private fun DownloadsBody(
             val totalBytes = completed.sumOf { it.bytes }
             item { SectionHeader("已下载 · ${completed.size} 章 · ${formatSize(totalBytes)}") }
             doneGroups.forEach { (mangaId, group) ->
+                val expanded = mangaId in expandedBooks
                 item(key = "dg-$mangaId") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                     ) {
-                        Text(
-                            text = titleOf(mangaId, group.first().mangaTitle),
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            "${group.size} 章 · ${formatSize(group.sumOf { it.bytes })}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = titleOf(mangaId, group.first().mangaTitle),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "${group.size} 章 · ${formatSize(group.sumOf { it.bytes })}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            ToolbarButton(
+                                label = "离线阅读",
+                                onClick = { onOpen(group.first()) },
+                                icon = ZyGlyph.Download,
+                                modifier = Modifier.testTag("download-book-read-$mangaId"),
+                            )
+                            ToolbarButton(
+                                label = if (expanded) "收起" else "展开 ${group.size} 章",
+                                onClick = {
+                                    expandedBooks = if (expanded) expandedBooks - mangaId else expandedBooks + mangaId
+                                },
+                                selected = expanded,
+                                icon = if (expanded) ZyGlyph.ChevronUp else ZyGlyph.ChevronDown,
+                            )
+                        }
                     }
                 }
-                items(group, key = { "done-${it.mangaId}-${it.chapterId}" }) { meta ->
-                    CompletedRow(
-                        meta = meta,
-                        onOpen = { onOpen(meta) },
-                        onDelete = { state.downloads.deleteDownload(meta.mangaId, meta.chapterId) },
-                    )
+                if (expanded) {
+                    items(group, key = { "done-${it.mangaId}-${it.chapterId}" }) { meta ->
+                        CompletedRow(
+                            meta = meta,
+                            onOpen = { onOpen(meta) },
+                            onDelete = { state.downloads.deleteDownload(meta.mangaId, meta.chapterId) },
+                        )
+                    }
                 }
             }
         }

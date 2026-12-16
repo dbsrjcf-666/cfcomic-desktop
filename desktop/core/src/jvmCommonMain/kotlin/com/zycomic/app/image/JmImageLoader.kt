@@ -149,7 +149,17 @@ object JmImageLoader {
         }.getOrNull()
     }
 
+    /**
+     * 宿主可注入更快的还原器（桌面端用 Skia 原生解码/编码）。
+     *
+     * 默认的 ImageIO 路径解一张 webp 要 ~700ms（纯 Java 解码器），
+     * 整章 30 页光这一步就要 20 秒；Skia 原生只要几十毫秒。
+     */
+    @Volatile
+    var fastRestorer: ((ByteArray, Int) -> ByteArray)? = null
+
     fun descramble(raw: ByteArray, count: Int): ByteArray {
+        fastRestorer?.let { return it(raw, count) }
         val restorer = jvmRestorer
             ?: throw IOException("当前平台没有可用的 JM 条带还原实现")
         return restorer.invoke(null, raw, count) as ByteArray

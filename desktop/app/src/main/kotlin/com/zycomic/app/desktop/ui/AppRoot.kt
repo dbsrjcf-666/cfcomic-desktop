@@ -43,12 +43,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.zycomic.app.desktop.AppState
+import com.zycomic.app.desktop.BrowsePageType
 import com.zycomic.app.desktop.ContentSource
 import com.zycomic.app.desktop.JmBrowseMode
 import com.zycomic.app.desktop.GridTitlePlace
+import com.zycomic.app.desktop.SearchSort
+import com.zycomic.app.desktop.hasSearchStateData
 import com.zycomic.app.desktop.tag
 import com.zycomic.app.desktop.ManwaMode
 import com.zycomic.app.desktop.ThemeMode
@@ -74,6 +78,23 @@ fun AppRoot(
     val scope = rememberCoroutineScope()
     val screen = state.screen
     var showTagDialog by remember { mutableStateOf(false) }
+
+    // 「隐藏」入口：右键菜单里加「隐藏 / 取消隐藏」；被隐藏的书在浏览/搜索列表里同样遮住
+    val hiddenMenu: (com.zycomic.app.data.dto.Manga) -> List<CardMenuItem> = { manga ->
+        if (state.isShelfHidden(manga.id)) {
+            listOf(CardMenuItem("取消隐藏") { state.unhideShelfItems(listOf(manga.id)) })
+        } else {
+            listOf(CardMenuItem("隐藏（加入书架并遮住）") { state.requestHideManga(manga) })
+        }
+    }
+    fun openManga(manga: com.zycomic.app.data.dto.Manga) {
+        when {
+            state.browseSelectionMode -> state.toggleBrowseSelection(manga.id)
+            // 被隐藏的书要先去验口令
+            state.isShelfMasked(manga.id) -> state.requestShelfHideUnlock()
+            else -> state.go(Screen.Detail(manga))
+        }
+    }
 
     // 阅读器全屏，不带顶栏
     if (screen is Screen.Reader) {
@@ -111,6 +132,8 @@ fun AppRoot(
         Scaffold(
         // 磨砂时主题里的 background 本身已是半透明色，不再额外压暗
         containerColor = MaterialTheme.colorScheme.background,
+        // 底部状态栏：当前源/线路 + 后台任务 + 预加载进度（沉浸模式也可见）
+        bottomBar = { AppStatusBar(state) },
         // 磨砂模式下背景半透明，才能透出窗口后面的模糊
         topBar = {
             AppTopBar(
@@ -118,7 +141,7 @@ fun AppRoot(
                 onSearch = { keyword ->
                     scope.launch {
                         if (state.appMode == com.zycomic.app.desktop.AppMode.NOVEL) {
-                            state.searchNovels(keyword)
+                            state.novel.searchNovels(keyword)
                         } else {
                             state.search(keyword)
                         }
@@ -164,33 +187,26 @@ fun AppRoot(
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             when (screen) {
-                Screen.Browse -> BrowseScreen(
+                Screen.Browse -> Column(Modifier.fillMaxSize()) {
+                    BrowseTabBar(state)
+                    Box(Modifier.weight(1f)) {
+                        if (state.activeBrowseTab?.pageType == BrowsePageType.YUZONG_RANK) {
+                            YuzongRankScreen(state)
+                        } else {
+                            BrowseScreen(
                     mangas = state.rank,
-                    sourceOptions = buildList {
-                        add("manwa" to "漫蛙")
-                        add("jm" to "JM")
-                        add("picacg" to "哔咔")
-                        add("local" to "本地")
-                        if (state.plugins.isNotEmpty()) add("plugin" to "插件")
-                    },
-                    selectedSource = state.source.tag(),
-                    onSelectSource = { tag ->
-                        scope.launch {
-                            state.switchSource(
-                                when (tag) {
-                                    "jm" -> ContentSource.JM
-                                    "picacg" -> ContentSource.PICACG
-                                    "local" -> ContentSource.LOCAL
-                                    "plugin" -> ContentSource.PLUGIN
-                                    else -> ContentSource.MANWA
-                                },
-                            )
-                        }
-                    },
-                    onOpen = { state.go(Screen.Detail(it)) },
+                    onOpen = { manga -> openManga(manga) },
+                    initialScroll = state.scrollIndexOf("browse|${state.activeBrowseTabId}"),
+                    onScroll = { state.rememberScrollIndex("browse|${state.activeBrowseTabId}", it) },
                     loadingMore = state.loadingMore,
+                    loading = state.busy,
+                    selectionMode = state.browseSelectionMode,
+                    selected = state.browseSelection,
                     hasMore = state.rankHasMore,
                     onLoadMore = { scope.launch { state.loadRank(loadMore = true) } },
+                    onAddToShelf = { manga -> state.addToShelf(manga) },
+                    extraMenu = hiddenMenu,
+                    maskedIds = state.maskedShelfIds,
                     columns = state.gridColumns,
                     viewMode = state.viewMode,
                     onViewModeChange = { state.switchViewMode(it) },
@@ -202,21 +218,9 @@ fun AppRoot(
                     } else {
                         "没有内容"
                     },
-                    headerText = if (state.source == ContentSource.MANWA && state.manwaMode == ManwaMode.CLASSES) {
-                        val gender = ManwaFilters.GENDERS.firstOrNull { it.first == state.manwaGender }?.second ?: ""
-                        val area = ManwaFilters.AREAS.firstOrNull { it.first == state.manwaArea }?.second ?: ""
-                        val end = ManwaFilters.ENDS.firstOrNull { it.first == state.manwaEnd }?.second ?: ""
-                        val order = ManwaFilters.ORDERS.firstOrNull { it.first == state.manwaOrder }?.second ?: ""
-                        val tags = if (state.manwaTags.isEmpty()) {
-                            "不限标签"
-                        } else {
-                            "标签 ${state.manwaTags.size} 个：" + state.manwaTags.joinToString("、")
-                        }
-                        "$gender · $area · $end · $order · $tags · 已加载 ${state.rank.size} 条"
-                    } else if (state.source == ContentSource.JM && state.jmMode == JmBrowseMode.CATEGORY) {
-                        val name = JmCategories.ALL.firstOrNull { it.first == state.jmCategory }?.second ?: "分类"
-                        val sort = JmCategories.ORDERS.firstOrNull { it.first == state.jmOrder }?.second ?: ""
-                        "$name · $sort · 已加载 ${state.rank.size} 条"
+                    // 筛选摘要已经在 FilterBar 里，这里只留一个轻量的计数，避免两行重复
+                    headerText = if (state.rank.isNotEmpty() && state.activeBrowseTab?.pageType != BrowsePageType.YUZONG_RANK) {
+                        "已加载 ${state.rank.size} 条"
                     } else {
                         null
                     },
@@ -377,7 +381,14 @@ fun AppRoot(
                     } else {
                         emptyList()
                     },
-                )
+                            )
+                        }
+                        // 多选操作条贴底（与书架同一套样式）
+                        if (state.browseSelectionMode) {
+                            BrowseSelectionOverlay(state, Modifier.align(Alignment.BottomCenter))
+                        }
+                    }
+                }
                 Screen.Shelf -> ShelfScreen(
                     state = state,
                     onResume = { item -> scope.launch { state.openShelfItem(item) } },
@@ -389,6 +400,8 @@ fun AppRoot(
                     onAssignCategoryMany = { ids, categoryId -> state.assignCategoryMany(ids, categoryId) },
                     onMarkReadMany = { ids -> state.markReadMany(ids) },
                     onRemoveMany = { ids -> state.removeFromShelfMany(ids) },
+                    initialScroll = state.scrollIndexOf("shelf|${state.shelfMode}|${state.selectedCategory ?: "all"}"),
+                    onScroll = { state.rememberScrollIndex("shelf|${state.shelfMode}|${state.selectedCategory ?: "all"}", it) },
                 )
                 Screen.GlobalResults -> GlobalResultsScreen(
                     hits = state.globalResults,
@@ -401,30 +414,30 @@ fun AppRoot(
                     onViewModeChange = { state.switchViewMode(it) },
                     columns = state.gridColumns,
                     onColumnsChange = { state.switchGridColumns(it) },
-                    onOpen = { hit -> state.openGlobalHit(hit) },
+                    titleFull = state.titleFull,
+                    titlePlace = state.titlePlace,
+                    onOpen = { hit -> scope.launch { state.openGlobalHit(hit) } },
+                    initialScroll = state.scrollIndexOf("global|${state.globalKeyword}"),
+                    onScroll = { state.rememberScrollIndex("global|${state.globalKeyword}", it) },
                 )
 
-                Screen.Search -> BrowseScreen(
-                    searchHistory = state.searchHistory,
-                    onPickSearchHistory = { keyword -> scope.launch { state.search(keyword) } },
-                    onRemoveSearchHistory = { keyword -> state.removeSearchHistory(keyword) },
-                    onClearSearchHistory = { state.clearSearchHistory() },
-                    mangas = state.results,
-                    onOpen = { state.go(Screen.Detail(it)) },
-                    loadingMore = state.loadingMore,
-                    hasMore = state.searchHasMore,
-                    onLoadMore = {
-                        scope.launch { state.search(state.lastKeyword, loadMore = true) }
-                    },
-                    columns = state.gridColumns,
-                    viewMode = state.viewMode,
-                    onViewModeChange = { state.switchViewMode(it) },
-                    onColumnsChange = { state.switchGridColumns(it) },
-                )
+                Screen.Search -> Box(Modifier.fillMaxSize()) {
+                    SearchScreenContent(
+                        state = state,
+                        onOpen = { manga -> openManga(manga) },
+                        extraMenu = hiddenMenu,
+                        onLoadMore = {
+                            scope.launch { state.search(state.lastKeyword, loadMore = true) }
+                        },
+                    )
+                    if (state.browseSelectionMode) {
+                        BrowseSelectionOverlay(state, Modifier.align(Alignment.BottomCenter))
+                    }
+                }
                 is Screen.Detail -> DetailScreen(
                     state = state,
                     manga = screen.manga,
-                    onRead = { chapter -> scope.launch { state.openReader(screen.manga, chapter) } },
+                    onRead = { shown, chapter -> scope.launch { state.openReader(shown, chapter) } },
                     onContinue = { item -> scope.launch { state.resume(item) } },
                     onDownload = { chapter -> scope.launch { state.downloadChapter(screen.manga, chapter) } },
                     onTagClick = { tag -> scope.launch { state.openTag(tag) } },
@@ -445,6 +458,7 @@ fun AppRoot(
                     onInstall = { entry -> scope.launch { state.installExtension(entry) } },
                     onUninstall = { entry -> state.uninstallExtension(entry) },
                     onBack = { state.back() },
+                    installedVersions = state.installedExtensionVersions,
                 )
                 Screen.NovelShelf -> NovelShelfScreen(state)
                 Screen.NovelCache -> NovelCacheScreen(state)
@@ -454,10 +468,25 @@ fun AppRoot(
                     onViewModeChange = { state.switchViewMode(it) },
                     columns = state.gridColumns,
                     onColumnsChange = { state.switchGridColumns(it) },
+                    titleFull = state.titleFull,
+                    titlePlace = state.titlePlace,
                     items = state.historyItemsForMode,
                     onDelete = { item -> state.removeHistoryItem(item.mangaId) },
                     onOpen = { item -> scope.launch { state.openHistoryItem(item) } },
                     onClear = { state.clearHistory() },
+                    maskedIds = state.maskedShelfIds,
+                    hiddenIds = state.hiddenShelfIds,
+                    onMaskedOpen = { state.requestShelfHideUnlock() },
+                    onHide = { item -> state.requestHideShelfItems(listOf(item.mangaId)) },
+                    onUnhide = { item -> state.requestUnhideShelfItems(listOf(item.mangaId)) },
+                    onHideMany = { ids -> state.requestHideShelfItems(ids) },
+                    onUnhideMany = { ids -> state.requestUnhideShelfItems(ids) },
+                    onDeleteMany = { ids ->
+                        ids.forEach { id -> state.removeHistoryItem(id) }
+                    },
+                    onResume = { item -> scope.launch { state.resumeHistoryItem(item) } },
+                    initialScroll = state.scrollIndexOf("history|${state.shelfMode}"),
+                    onScroll = { state.rememberScrollIndex("history|${state.shelfMode}", it) },
                 )
                 Screen.Downloads -> DownloadsScreen(
                     state = state,
@@ -556,7 +585,7 @@ fun AppRoot(
                 }
             }
 
-            if (state.busy) {
+            if (state.showBlockingOverlay) {
                 LoadingOverlay(state.status.ifBlank { "处理中…" })
             } else if (!state.isBooted && state.error == null && screen == Screen.Browse) {
                 // 只有还没连接成功、且没有报错时才显示这层遮罩；
@@ -574,9 +603,125 @@ fun AppRoot(
                     },
                 )
             }
+
+            if (showTagDialog) {
+                ManwaTagDialog(
+                    initial = state.manwaTags,
+                    onDismiss = { showTagDialog = false },
+                    onConfirm = { tags ->
+                        showTagDialog = false
+                        scope.launch { state.setManwaTags(tags) }
+                    },
+                )
+            }
+
+            // 隐藏相关的全局弹框：待隐藏时设口令、点到被隐藏的书时解锁
+            ShelfHideHost(state)
+
+            // Ctrl+K 命令面板
+            if (state.showCommandPalette) CommandPalette(state)
         }
     }
     }
+}
+
+/** 搜索页内容：与浏览页共用网格，筛选/排序只作用于已加载的 results。 */
+@Composable
+internal fun SearchScreenContent(
+    state: AppState,
+    onOpen: (com.zycomic.app.data.dto.Manga) -> Unit,
+    extraMenu: (com.zycomic.app.data.dto.Manga) -> List<CardMenuItem>,
+    onLoadMore: () -> Unit,
+) {
+    val visibleResults = state.visibleSearchResults
+    val searchSource = state.overrideSource ?: state.source
+    val filteredEmpty = state.results.isNotEmpty() && visibleResults.isEmpty()
+    val hasStateData = hasSearchStateData(state.results)
+    val canLoadMore = state.searchHasMore && state.results.isNotEmpty()
+    BrowseScreen(
+        mangas = visibleResults,
+        onOpen = onOpen,
+        initialScroll = state.scrollIndexOf("search|${state.lastKeyword}"),
+        onScroll = { state.rememberScrollIndex("search|${state.lastKeyword}", it) },
+        loadingMore = state.loadingMore,
+        loading = state.busy,
+        selectionMode = state.browseSelectionMode,
+        selected = state.browseSelection,
+        hasMore = state.searchHasMore,
+        onLoadMore = onLoadMore,
+        onAddToShelf = { manga -> state.addToShelf(manga) },
+        extraMenu = extraMenu,
+        maskedIds = state.maskedShelfIds,
+        columns = state.gridColumns,
+        viewMode = state.viewMode,
+        onViewModeChange = { state.switchViewMode(it) },
+        onColumnsChange = { state.switchGridColumns(it) },
+        // 搜索结果和浏览页共用同一套显示偏好，否则「书名完整显示」在此页失效
+        titlePlace = state.titlePlace,
+        titleFull = state.titleFull,
+        emptyHint = when {
+            state.results.isEmpty() && state.lastKeyword.isBlank() -> "输入关键词开始搜索"
+            state.results.isEmpty() ->
+                "没有搜到「${state.lastKeyword}」，可以换个关键词或改用全局搜索"
+            filteredEmpty -> "没有符合筛选条件的作品"
+            else -> "没有搜到「${state.lastKeyword}」，可以换个关键词或改用全局搜索"
+        },
+        emptySubHint = when {
+            !filteredEmpty -> "换个关键词试试，或切换来源后再搜"
+            state.loadingMore -> "正在加载下一页，稍候会自动刷新"
+            canLoadMore -> "可以切换状态 / 排序，或点「加载更多」继续找"
+            else -> "可以切换状态 / 排序，或换个关键词再搜"
+        },
+        chipRows = buildList {
+            if (hasStateData) {
+                add(
+                    ChipRow(
+                        options = listOf("" to "全部", "连载" to "连载", "完结" to "完结"),
+                        selected = state.searchEndFilter,
+                        onSelect = { value -> state.switchSearchEndFilter(value) },
+                    ),
+                )
+            }
+            add(
+                ChipRow(
+                    options = listOf(
+                        "" to "默认",
+                        "title" to "书名",
+                        "author" to "作者",
+                    ),
+                    selected = when (state.searchSort) {
+                        SearchSort.DEFAULT -> ""
+                        SearchSort.TITLE -> "title"
+                        SearchSort.AUTHOR -> "author"
+                    },
+                    onSelect = { key ->
+                        state.switchSearchSort(
+                            when (key) {
+                                "title" -> SearchSort.TITLE
+                                "author" -> SearchSort.AUTHOR
+                                else -> SearchSort.DEFAULT
+                            },
+                        )
+                    },
+                ),
+            )
+        },
+        headerText = if (state.results.isNotEmpty()) {
+            val base = "搜索结果 ${visibleResults.size} 条"
+            if (visibleResults.size != state.results.size) {
+                "$base（共 ${state.results.size} 条）"
+            } else {
+                base
+            }
+        } else {
+            null
+        },
+        badge = platformLabel(searchSource),
+        badgeColor = sourceColor(searchSource),
+        selectionToggle = { state.toggleBrowseSelectionMode() },
+        showLoadMore = state.results.isNotEmpty(),
+        filterBarModifier = Modifier.testTag("search-filter-bar"),
+    )
 }
 
 /** 「更多标签」这一项的伪 key，不会作为真实标签提交。 */

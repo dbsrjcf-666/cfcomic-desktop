@@ -13,6 +13,49 @@ ZYComic（komikku / Mihon 系 Android App）的桌面移植。与 Android 端在
 | P3 | 阅读器进阶 | 🟡 预取、翻话、分页模式已完成；双页跨页/分块解码未做 |
 | P4 | 下载队列 + 离线阅读 | ✅ 实测 39 页整章 |
 | P6 | 设置页（线路固定/存储统计/清理） | ✅ |
+| P7 | 启动页快测缓存 / 平台开关 / 测速明细 | ✅ 24h 快测 + 平台开关 + 每平台成功/失败/百分比 |
+| P8 | 浏览页混合标签 / 宇总排行 | ✅ 标签栏+管理+每 Tab 筛选；B 站/腾讯/快看排行与排名角标 |
+| P9 | 浏览页禁漫号 / 随机本 / 刷新 | ✅ 正整数跳转、JM 连载更新随机本、宇总强制重抓 |
+| P10 | 浏览页布局 / 宇总封面与点击 | ✅ 标签栏自动换行、旧源切换条移除、外部封面下载、唯一结果直进详情 |
+| P11 | 设置页线路/开发合并 + 原地测速 | ✅ 重复按钮合并；测速不再跳启动页；刷新配置后立即重连；切源复用连接 |
+| P12 | 哔咔链路 / 配置可见性 | ✅ 详情按页拉章节、图源回落内置域名、配置概览与变化说明、切分类显示加载中 |
+| P13 | 哔咔分类与图片链路 | ✅ 分类改用主题标题、图源域名按实测修正、GET 探活、图片三级重试与失败重试按钮 |
+| P14 | 图源测速明细 | ✅ 设置页逐个列出图源耗时/超时，并汇总可用数与最快域名 |
+| P15 | 测速结果展示 + 浏览页多选 | ✅ 线路/图源列表带耗时；多选 + 批量加入书架/批量下载 |
+| P16 | 加载提示去重 + 漫画/小说存储隔离 + 备份脱敏 | ✅ 列表页只保留内联 loading；`shelf_item.kind`；备份排除凭据 |
+| P17 | 内容源接口收敛（阶段 A+B） | ✅ `SourceApi` + 5 个适配器；loadRank/search/detailOf/chaptersOf/openChapter/downloadChapter 不再按源分支 |
+| P18 | 小说 / 漫画代码拆分（阶段 A） | ✅ 小说状态与持久化移到 `NovelSession`；`AppState` 只留导航动作 |
+| P19 | 连接 / 线路 / 测速拆分（阶段 C） | ✅ `SourceSession` 持有客户端、线路计划、平台开关、线路池、测速结果与耗时历史 |
+| P20 | 小说动作迁移（阶段 A 收尾） | ✅ 45 个小说动作搬进 `NovelSession`；壳层依赖走 `NovelHost` 回调 |
+| P21 | 每源 `connect()`（阶段 D） | ✅ `SourceApi.connect` + `supportsDownload` / `refreshOffline`；`bootstrap` 不再按源分支 |
+| P22 | 桌面端 UI 第一轮 | ✅ 筛选折叠、自绘图标 + tooltip、Ctrl+1/2/R 与 `/`、右键菜单、设置页限宽 |
+| P23 | 桌面端 UI 第二轮 | ✅ 统一空态/加载态、详情页操作分层与紧凑章节行、阅读器图标工具栏、颜色收口 |
+| P24 | 搜索历史合并 + 设置分页 | ✅ 历史只在下拉里、最多 5 行可滚动、清空置顶；`线路与测速` / `图源` 分页 |
+| P25 | 跨源跳转修复 + token 加密 | ✅ `currentSourceApi` 跟随 `overrideSource`；`openGlobalHit` 先连目标源；哔咔 token AES-GCM 落库 |
+| P26 | 漫蛙账号登录 | ✅ CookieJar + login/userInfo/logout + 设置页账号卡片 + CLI `manwaaccount` |
+| P27 | 应用图标 + 收藏同步 | ✅ 自绘 CFComic 图标（窗口/任务栏/exe/MSI/快捷方式）；`favorites/history/setFavorite` + 设置页双向同步 |
+| P28 | 签到 + 历史同步 + 书架联动 | ✅ `welfare` 签到（登录/启动自动补签）、导入站点历史、加/移书架自动同步站点收藏 |
+| P29 | 书名完整显示覆盖所有网格 | ✅ 浏览/搜索/全局搜索/宇总排行/书架/历史都跟随「显示」页的书名设置 |
+| P30 | 线路池只认配置文件 | ✅ 删除内置备用线路与图源域名混入；线路取 lines/lines2，图源取 sources/sources2；设置页数量随配置更新 |
+| P31 | 测速历史裁剪 + 配置字段提示 | ✅ `probe_history` 只保留当前池内线路；配置出现未知字段（如 lines4）时设置页提示 |
+| P32 | 阅读时预加载整章 | ✅ `ReaderPrefetcher` 3 并发把整章字节写进磁盘缓存（不解码）+ 设置开关；顺手修了分页模式只预取当前屏的 bug |
+| P33 | 下一话预热 + 底部状态栏 | ✅ 读到末尾预热下一话前 10 页（`NextChapterPrefetcher`）；`AppStatusBar` 常显源/线路/任务/预加载进度 |
+| P34 | 图片加载健壮性与提速 | ✅ 失败自动重试（取消不误判 + 20s TTL + 换图源）；图片客户端连接复用；JM 条带还原改用 Skia 原生 |
+| P35 | 阅读器缩放 | ✅ 顶栏 −/百分比/+ + `+ - 0` 键 + Ctrl+滚轮；50%~300% 持久化；缩小走「图片变窄居中」，分页模式放大可拖拽 |
+| P36 | 裸 IP 图源改写 + 翻话兜底 | ✅ 封面/正文图地址是裸 IP 时按路径改写回图源池域名（优先测速选中的图源）；JM 没有 `prev/next` 时按目录顺序补上上一话/下一话 |
+| P37 | 书架隐藏（隐身） | ✅ 隐藏的书仍在原位但封面不下载、书名/进度占位；口令 AES-GCM 落库、重启重锁；卡片/多选/顶栏入口 + 设置页口令管理；历史页同步遮住 |
+| P38 | 卡片统一 + 隐藏入口补齐 | ✅ 书架/历史改用浏览同一套 `MangaCard`/`MangaRow` 并支持右键菜单；浏览右键/多选也能隐藏（加入书架并遮罩）；浏览多选改成带文字的 chip；书架顶栏收成两行、隐藏入口一直显示 |
+| P39 | 漫画模式界面统一 | ✅ 新增 `UiKit`（PagePadding / PageTitle / SelectionBar / platformLabel）；浏览多选条搬到页面底部与书架一致、搜索页补上；全局搜索改用同一套卡片 + 来源角标；历史补网格模式；各页留白统一 20/16 |
+| P40 | 历史多选 + 同功能按钮统一 | ✅ 历史页多选（底部 SelectionBar：隐藏/取消隐藏/从历史删除）；新增 `ToolbarButton`（多选/筛选/检查更新/隐藏/清空…全站同一外观）；`requestUnhideShelfItems` 补锁校验 |
+| P41 | 体验优化六项 | ✅ 右键「继续阅读」（跨源先切源确认再直开阅读器）；列表滚动位置恢复（浏览/搜索/全局/书架/历史）；阅读器跳页输入框 + 底部进度条；章末「下一话」大按钮（条漫页脚 + 分页浮层）；下载页按书折叠 + 一键离线阅读；Ctrl+K 命令面板（搜书续读 + 常用动作，过滤隐藏书） |
+| P42 | 网络层提速 | ✅ `raceCandidates` 图源并发竞速（hedged request，800ms 追加下一候选，快失败立刻换）；`ImageHostHealth` 域名健康度（连续失败 2 次冷却 60s 排末尾、竞速胜者下次排第一）；设置页「预取并发数 1~6 路」「下一话预热页数 3~30 页」可调且持久化 |
+| P43 | 阅读器收尾 | ✅ 保存当前页图片（`图片\CFComic\<书名>\<章节>_<页码>`，顶栏按钮 + 底部提示）；阅读滤镜原图/黑白/反色（设置页 + 顶栏循环切换，不改原图）；翻页动画开关；双页跨页匹配（横版页独占一屏，`ImageAspectCache` + `buildDoubleScreens`） |
+| P44 | 数据安全 | ✅ 备份脱敏补漏（`shelf_hide_pwd` / `shelf_hidden_ids` 不进备份）；漫蛙 cookie 用 SecretStore 加密落库并自动迁移旧明文；扩展下载 `PK` 魔数校验（拦镜像返回的网页）、安装前信任提示、按版本号比较显示「更新 / 重装」 |
+| P45 | 文档自查清理 | ✅ 根 README 功能矩阵 / P0~P2 缺口 / 建议补齐顺序 / 自查清单按 1.20~1.29 现状重写；`AppState` 拆分留待后续纯重构版本 |
+| P46 | 书架智能筛选 | ✅ 筛选面板新增「未读/已读」「已下载/未下载」「仅显示已下载」三组（默认全部、偏好不落库）；判定抽为纯函数 `ui/ShelfFilter.kt`（已读口径 `lastPage + 1 >= lastPageTotal`）；已下载集合 IO 协程扫描 + 非持久化 `downloadsRevision`/`invalidateDownloads()` 刷新；不做「已完结」（书架侧无该字段）。测试 402 → 416（`ShelfFilterTest` 8 + `ShelfFilterScreenTest` 6） |
+| P47 | 阅读器点击区自定义 | ✅ 分页阅读器左/中/右三块点击区动作可选（上一页/下一页/菜单/无），默认保持 左=上一页、中=无、右=下一页；「菜单」= 切换 `readerImmersive`（顶栏 + 底部进度条）；纯函数 `ui/TapZone.kt`（RTL 映射 + `width<=0` 兜底）；`AppState` 新增 `reader_tap_left/center/right` 三个持久化 KEY（非法值回退默认）；设置页「阅读」分区三行 × 4 chip（`settings-tap-{left|center|right}-{prev|next|menu|none}`）；条漫模式未接入。测试 416 → 430（`ui/TapZoneTest` 7 + `ReaderTapZoneStateTest` 4 + `ui/ReaderTapZoneUiTest` 2 + `ui/SettingsTapZoneTest` 1） |
+| P48 | 条漫自动滚动 | ✅ 条漫（WEBTOON）模式自动匀速滚动：顶栏文本开关（仅条漫模式显示，默认关、不持久化，文案「开启自动滚动」/「关闭自动滚动」，`stateDescription` 区分滚动中/已暂停）；空格在开启时暂停/恢复、未开启保持下翻一屏；单击在开启时暂停/恢复、未开启无动作（双击 1↔2 缩放保持不变，顺手修 `pointerInput` 捕获旧 `zoomed` 导致 2→1 失效）；手动拖动/缩放/进度条/跳页/条漫方向键/PageUp/PageDown/Home/End 自动暂停，滚动到底停住不自动翻章，切章/切模式重置；速度 1~5 档（默认 3，设置页「阅读」分区滑杆 `settings-auto-scroll-speed`，`KEY_READER_AUTO_SCROLL_SPEED` 持久化）；纯逻辑状态机/步进在 `ui/AutoScroll.kt`。测试 430 → 453（`ui/AutoScrollTest` 8 + `ReaderAutoScrollStateTest` 6 + `ui/ReaderAutoScrollUiTest` 8 + `ui/SettingsAutoScrollTest` 1） |
+| P49 | 搜索界面对标浏览界面统一 | ✅ 搜索页（复用 `BrowseScreen`）补齐与浏览页一致的页壳：搜索筛选条（状态：全部/连载/完结；排序：默认/书名/作者，纯函数 `SearchResultFilter.kt`，`hasSearchStateData` 判定无连载状态数据源时不显示状态行，客户端筛选已加载结果、空态/加载更多按未过滤 `results` 判定，空态提示区分有无下一页/是否加载中）；多选入口 `search-multi-toggle` + 筛选/排序/新搜索时裁剪 `browseSelection`、`selectAllBrowse` 搜索页改 toggle（只选当前可见集）；空态 `EmptyState(title+hint)`、标题行 `PageTitle`、加载态 `LoadingState` 统一；来源角标 `badge = platformLabel(当前源)` + 共用 `PlatformBadge`（中性深色遮罩 + 平台色圆点 + 白字，搜索/浏览/全局搜索统一），`UiKit.kt` 新增 `sourceColor` / `browsePlatformColor`；视觉收口：空态/加载态占位 180dp、「加载更多」改 `ToolbarButton`、`FilterBar` 折叠摘要 `weight(1f)` + chip 行距 8dp；筛选/排序为内存态不持久化、新搜索重置（`loadMore` 不清）。测试 453 → 474（`SearchResultFilterTest` 9 + `ui/SearchBrowseUnifyTest` 12） |
 | P5 | 打包 | ✅ 135.6MB exe（内置运行时，含 java.sql） |
 | P5 | CI | 🟡 工作流已写好，待推送验证 |
 | KMP | `:desktop:core` 的 jvm + android 双目标 | ✅ 均编译通过 |
@@ -46,11 +89,12 @@ pwsh -File desktop/ci.ps1 -Package   # 额外打 Windows 分发包
 
 ```bash
 ./gradlew :desktop:cli:offlineCheck          # 离线自检（46 项，不联网）
-./gradlew :desktop:app:test                  # 界面测试（14 项，不联网）
+./gradlew :desktop:app:test                  # 界面/状态测试（474 项，不联网）
 ./gradlew :desktop:cli:e2e                   # 端到端冒烟（联网，16 项）
 ./gradlew :desktop:cli:failover              # 线路故障转移（联网，3 项）
-./gradlew :desktop:cli:jm                    # JM 源冒烟（联网，14 项）
+./gradlew :desktop:cli:jm                    # JM 源冒烟（联网，18 项）
 ./gradlew :desktop:cli:picacg                # PicACG 冒烟（联网；有账号则跑全链路）
+./gradlew :desktop:cli:rank                  # 宇总排行（联网；B 站默认，可 --args="rank TENCENT --sub pay"）
 ./gradlew :desktop:app:run                   # 启动桌面应用
 ./gradlew :desktop:app:createDistributable   # 打包
 ```
@@ -63,6 +107,31 @@ pwsh -File desktop/ci.ps1 -Package   # 额外打 Windows 分发包
 ```
 
 ## 功能与实现要点
+
+### 连接 / 线路 / 测速（`SourceSession` + `SourceApi.connect`）
+
+- `SourceSession`（`desktop/app/.../SourceSession.kt`）持有与站点打交道的运行态：已建立的客户端、当前线路、平台开关、线路池/图源池、测速进度与耗时历史。
+- 判定也在这里：`isActive(源)`（替代 `source == ContentSource.X`）、`currentLine(源)`、`hasLiveClient(源)`、`fastProbeCacheFresh()`、`orderedByHistory()`。
+- 每个源在自己的 `SourceApi.connect(config)` 里决定怎么连；`bootstrap()` 只读配置、刷线路池、置 busy/error，不再按源分支。
+- `supportsDownload`（本地源 false）与 `refreshOffline()`（本地重新扫描、插件重载）把剩下两处离线特判也收进了接口。
+- 落盘仍由会话负责：`plan_manwa` / `plan_jm` / `plan_picacg`、三个 `*_image`、`*_enabled`、`probe_history` / `last_full_probe_at`，格式与旧版一致。
+- `SourceSessionTest`（8 项）+ `SourceConnectTest`（5 项）覆盖开关落盘、计划持久化、测速历史、快测缓存、各源连接与离线刷新。
+
+### 小说 / 漫画代码拆分（`NovelSession`）
+
+- `NovelSession`（`desktop/app/.../NovelSession.kt`，约 1000 行）就是小说模式的全部：书架/历史、书源规则、搜索/浏览、详情/阅读、排版、进度、书签、离线缓存，以及 45 个动作（打开、翻章、搜索、缓存整本、导入导出…）。
+- 与壳层只通过 `NovelHost` 接口交互：`libraryStore` / `notify` / `currentError` + `reportError` / `currentScreen` + `replaceScreen` / `navigateTo` / `reloadLibrary` / `searchBoxText` / `recordSearchHistory` / `isOnShelf` / `removeFromShelf` / `setAppMode` / `backgroundScope`。`AppState` 用一个私有匿名对象实现它。
+- 持久化仍由会话负责（`novel_*` 键），`AppState.init` 只调用 `novel.loadFrom(store)`。
+- UI 与测试统一调用 `state.novel.<动作>()`。
+- `NovelSessionSplitTest`（5 项）+ `NovelSessionActionsTest`（6 项）覆盖状态隔离、落盘往返、书签、进度、书架、模式切换。
+
+### 启动测速与平台开关
+
+- 首次启动完整测速；24 小时内再次启动沿用快测缓存（`ProbeCachePolicy.TTL_MS`），过期自动完整测速。
+- 启动页显示每个平台「线路 已测/总数（可用/失败）」和百分比、已就绪 N/M，可随时「重新完整测速」。
+- 漫蛙/JM/哔咔可在启动页和设置页独立开关；关闭后不参与启动测速，并从浏览源切换、全局搜索中隐藏；至少保留一个。
+- 平台开关/重新测速通过 `prepareGeneration` 取消旧一轮，避免两轮结果互相覆盖。
+- 测试：`PlatformRouteProbeTest`、`StartupProbeTest`、`StartupScreenTest`。
 
 ### 网络与线路
 
@@ -106,7 +175,13 @@ pwsh -File desktop/ci.ps1 -Package   # 额外打 Windows 分发包
 1. `ImageHostPicker` 并发探 `currentImgDomain + imgDomains`，选第一个能连上的；
 2. `ChapterUrls.pages(content, preferredHost)` 会把**绝对地址的 host 也改写**成选中的域名——
    只替换相对路径的拼接是不够的，那样故障转移形同虚设；
-3. 选中的域名在会话内缓存。
+3. 选中的域名在会话内缓存；
+4. **裸 IP / 旧域名改写**（1.21.0）：站点偶尔把地址写成 `https://52.128.242.34:8088/static/upload3/...`，
+   这种地址不在图源池里、换不到备用域名，实测还连不上（书架封面就是这么全挂的）。
+   `ImageHostGroups.rewriteHost()` 按路径特征认出来源（漫蛙 `/static/upload*`、JM `/media/albums|photos/`）后
+   改写成该源图源池里**测速选中的域名**；插件封面 / 小说封面 / 哔咔 `tobeimg` 路径对不上，不会被误改。
+   `imageCandidates()` 给出的尝试顺序是「改写后的域名 → 原地址 → 同组备用域名（最多 2 个）」，
+   首选地址失败仍退避 400ms 重试一次。图片客户端连接超时 4s（读 20s / 调用 45s），不可达的图源不会让封面干等。
 
 ### JM 源
 
@@ -325,6 +400,24 @@ interface DesktopSource {
 `no such table: shelf_category` 崩溃——所有测试都用新建的临时库，完全没暴露。
 现在 `LibrarySelfCheck` 里有一条专门模拟旧版表结构的回归测试。
 
+### 书架隐藏（隐身）
+
+「隐藏」不是移出书架：书还在原位，但别人扫一眼看不出是什么书，自己点开要先验口令。
+
+- 隐藏条目：**封面不下载**（画 🔒 占位块）、书名显示「已隐藏的漫画」、进度/分类/来源/更新提示都不显示；
+  关键词筛选也不匹配被隐藏的书（否则搜书名就能把真名筛出来）。历史页里同一本也一起遮住。
+- 口令：`SecretStore`（本机密钥 AES-GCM）加密后存 `app_state.shelf_hide_pwd`；`shelf_hidden_ids` 存隐藏集合。
+  未设口令时第一次隐藏会先弹「设置隐藏口令」（≥4 位），设完才隐藏。
+- 解锁只对本次会话有效，重启自动上锁；顶栏有「🔒 解锁隐藏（N 本）／🔓 上锁」。
+  点被遮住的书 → 口令框 → 输对后继续原动作；锁着时「取消隐藏」也要先验口令。
+- 入口：卡片/行上的「隐藏・取消隐藏」（1.23.0 起移进右键菜单）、多选工具栏的「隐藏」「取消隐藏」、
+  浏览页右键「隐藏（加入书架并遮住）」+ 多选工具条「隐藏」、历史页右键「隐藏 / 取消隐藏」、
+  设置 → 存储 → **书架隐藏**（设置/修改/清除口令；清除会一并取消全部隐藏）。
+- 「第一次隐藏必须先设口令」统一由 `AppState.requestHideShelfItems()` 挂起 `pendingHideIds`，
+  AppRoot 里的 `ShelfHideHost()` 弹设置口令框（设完自动落隐藏），所有入口行为一致。
+- 被隐藏的书在**浏览 / 搜索 / 历史 / 书架**里一律遮罩，点它先弹口令框（`state.requestShelfHideUnlock()`）。
+- 移出书架会一起清掉隐藏标记；隐藏只在本机生效，不会去站点取消收藏。
+
 ### 阅读器
 
 两种模式，**共用同一个"当前页"位置**，切换时互相对齐（`pageIndex` 是唯一真相，
@@ -341,6 +434,9 @@ Webtoon 断点：
 - 键盘：Space/→ 下翻、← 上翻、Home/End 首尾、Esc 退出、F11 全屏；
 - **目录**：顶栏「目录」打开章节目录（当前章高亮、显示已读标记），可直接跳到任意章节；
 - **章节内翻话**：接口的 `ChapterContent.prev/next` 给出相邻章节 id，顶部据此显示「上一话 / 下一话」。
+  JM 的章节接口从不返回这两个字段，所以用 `AppState.neighborChapterIds()` 按目录顺序兜底
+  （顺序与详情页一致，走 `normalizedChapters`；详情页打开时把已拉到的目录一并带进阅读器，
+  翻话时优先用 5 分钟目录缓存，不多打接口）。漫蛙把 `prev/next` 写成 `0` 时同样视为「没有相邻章节」。
   翻话前先落当前进度，翻话时不入返回栈；`LazyListState` 与缩放按 `chapterId` 重建，切章回到顶部。
 
 ### 手动检查工具（联网，不进 CI）
